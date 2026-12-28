@@ -1,0 +1,320 @@
+//! Accesso a Windows: stato del sistema, audio, schermo, registro.
+use std::ffi::c_void;
+use windows::core::{w, GUID, HSTRING, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{FILETIME, HWND};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::{eCapture, eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Power::*;
+use windows::Win32::System::Registry::*;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ---------- registro ----------
+pub fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
+    let mut v = 0u32;
+    let mut len = 4u32;
+    let r = unsafe {
+        RegGetValueW(root, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_REG_DWORD, None,
+            Some(&mut v as *mut u32 as *mut c_void), Some(&mut len))
+    };
+    r.is_ok().then_some(v)
+}
+
+pub fn reg_bytes(root: HKEY, key: &str, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; 256];
+    let mut len = buf.len() as u32;
+    let r = unsafe {
+        RegGetValueW(root, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_ANY, None,
+            Some(buf.as_mut_ptr() as *mut c_void), Some(&mut len))
+    };
+    r.is_ok().then(|| {
+        buf.truncate(len as usize);
+        buf
+    })
+}
+
+pub fn reg_string(root: HKEY, key: &str, name: &str) -> Option<String> {
+    let b = reg_bytes(root, key, name)?;
+    let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    Some(String::from_utf16_lossy(&u))
+}
+
+fn reg_set(root: HKEY, key: &str, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> bool {
+    unsafe {
+        RegSetKeyValueW(root, &HSTRING::from(key), &HSTRING::from(name), kind.0,
+            Some(data.as_ptr() as *const c_void), data.len() as u32)
+        .is_ok()
+    }
+}
+pub fn reg_set_dword(root: HKEY, key: &str, name: &str, v: u32) -> bool {
+    reg_set(root, key, name, REG_DWORD, &v.to_le_bytes())
+}
+pub fn reg_set_string(root: HKEY, key: &str, name: &str, v: &str) -> bool {
+    let b: Vec<u8> = wide(v).iter().flat_map(|c| c.to_le_bytes()).collect();
+    reg_set(root, key, name, REG_SZ, &b)
+}
+pub fn reg_delete(root: HKEY, key: &str, name: &str) {
+    unsafe {
+        let _ = RegDeleteKeyValueW(root, &HSTRING::from(key), &HSTRING::from(name));
+    }
+}
+
+// ---------- avvio automatico ----------
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn run_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" --hidden", exe.display()))
+}
+pub fn autostart() -> bool {
+    reg_string(HKEY_CURRENT_USER, RUN, "Goshell").is_some()
+}
+pub fn set_autostart(on: bool) -> bool {
+    match (on, run_command()) {
+        (true, Some(c)) => reg_set_string(HKEY_CURRENT_USER, RUN, "Goshell", &c),
+        _ => {
+            reg_delete(HKEY_CURRENT_USER, RUN, "Goshell");
+            !on
+        }
+    }
+}
+/// Portable: se la cartella è stata spostata, riallinea il percorso di avvio.
+pub fn refresh_autostart() {
+    if let (Some(old), Some(new)) = (reg_string(HKEY_CURRENT_USER, RUN, "Goshell"), run_command()) {
+        if old != new {
+            set_autostart(true);
+        }
+    }
+}
+
+// ---------- Game Bar ----------
+pub const GAMEBAR: [(&str, &str); 3] = [
+    (r"Software\Microsoft\Windows\CurrentVersion\GameDVR", "AppCaptureEnabled"),
+    (r"System\GameConfigStore", "GameDVR_Enabled"),
+    (r"Software\Microsoft\GameBar", "UseNexusForGameBarEnabled"),
+];
+pub fn gamebar_disabled() -> bool {
+    GAMEBAR.iter().all(|(k, n)| reg_dword(HKEY_CURRENT_USER, k, n) == Some(0))
+}
+
+/// 0x2E = modalità handheld (Xbox full screen experience).
+pub fn device_form() -> Option<u32> {
+    reg_dword(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\OEM", "DeviceForm")
+}
+
+// ---------- aspetto ----------
+pub fn light_theme() -> bool {
+    reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme") == Some(1)
+}
+pub fn accent(light: bool) -> (u8, u8, u8) {
+    // AccentPalette: 8 colori RGBA, dal più chiaro al più scuro; il 4° è l'accent.
+    let i = if light { 4 } else { 1 } * 4;
+    match reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette") {
+        Some(p) if p.len() >= i + 3 => (p[i], p[i + 1], p[i + 2]),
+        _ if light => (0, 95, 184),
+        _ => (96, 205, 255),
+    }
+}
+
+// ---------- risorse ----------
+#[derive(Default)]
+pub struct Cpu {
+    idle: u64,
+    total: u64,
+    pub percent: u32,
+}
+impl Cpu {
+    pub fn sample(&mut self) {
+        let (mut i, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+        if unsafe { GetSystemTimes(Some(&mut i), Some(&mut k), Some(&mut u)) }.is_err() {
+            return;
+        }
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+        let (idle, total) = (t(i), t(k) + t(u));
+        let (di, dt) = (idle.saturating_sub(self.idle), total.saturating_sub(self.total));
+        if self.total != 0 && dt > 0 {
+            self.percent = (100 - (di * 100 / dt).min(100)) as u32;
+        }
+        self.idle = idle;
+        self.total = total;
+    }
+}
+
+pub fn ram_percent() -> u32 {
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
+    m.dwMemoryLoad
+}
+
+/// (percentuale, in carica)
+pub fn battery() -> Option<(u32, bool)> {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    unsafe { GetSystemPowerStatus(&mut s) }.ok()?;
+    (s.BatteryLifePercent <= 100).then(|| (s.BatteryLifePercent as u32, s.ACLineStatus == 1))
+}
+
+// ---------- luminosità (piano energetico, schermo interno) ----------
+const SUB_VIDEO: GUID = GUID::from_u128(0x7516b95f_f776_4464_8c53_06167f40cc99);
+const BRIGHTNESS: GUID = GUID::from_u128(0xaded5e82_b909_4619_9949_f5d71dac0bcb);
+
+unsafe fn scheme() -> Option<GUID> {
+    let mut p: *mut GUID = std::ptr::null_mut();
+    if PowerGetActiveScheme(None, &mut p).is_err() || p.is_null() {
+        return None;
+    }
+    let g = *p;
+    let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(p as *mut c_void));
+    Some(g)
+}
+fn on_ac() -> bool {
+    battery().map_or(true, |b| b.1)
+}
+pub fn brightness() -> Option<u32> {
+    unsafe {
+        let s = scheme()?;
+        let mut v = 0u32;
+        let ok = if on_ac() {
+            PowerReadACValueIndex(None, Some(&s), Some(&SUB_VIDEO), Some(&BRIGHTNESS), &mut v).is_ok()
+        } else {
+            PowerReadDCValueIndex(None, Some(&s), Some(&SUB_VIDEO), Some(&BRIGHTNESS), &mut v) == 0
+        };
+        ok.then_some(v.min(100))
+    }
+}
+pub fn set_brightness(v: u32) {
+    unsafe {
+        let Some(s) = scheme() else { return };
+        if on_ac() {
+            let _ = PowerWriteACValueIndex(None, &s, Some(&SUB_VIDEO), Some(&BRIGHTNESS), v);
+        } else {
+            let _ = PowerWriteDCValueIndex(None, &s, Some(&SUB_VIDEO), Some(&BRIGHTNESS), v);
+        }
+        let _ = PowerSetActiveScheme(None, Some(&s));
+    }
+}
+
+// ---------- modalità energetica di Windows ----------
+pub const POWER_MODES: [(&str, u128); 3] = [
+    ("Risparmio", 0x961cc777_2547_4f9d_8174_7d86181b8a7a),
+    ("Bilanciato", 0),
+    ("Prestazioni", 0xded574b5_45a0_4f42_8737_46345c09c238),
+];
+unsafe fn powrprof(name: &[u8]) -> Option<unsafe extern "system" fn() -> isize> {
+    let lib = LoadLibraryW(w!("powrprof.dll")).ok()?;
+    GetProcAddress(lib, PCSTR(name.as_ptr()))
+}
+pub fn power_mode() -> Option<usize> {
+    unsafe {
+        let f = powrprof(b"PowerGetEffectiveOverlayScheme\0")?;
+        let f: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(f);
+        let mut g = GUID::zeroed();
+        if f(&mut g) != 0 {
+            return None;
+        }
+        POWER_MODES.iter().position(|m| GUID::from_u128(m.1) == g)
+    }
+}
+pub fn set_power_mode(i: usize) -> bool {
+    unsafe {
+        let Some(f) = powrprof(b"PowerSetActiveOverlayScheme\0") else { return false };
+        // La GUID (16 byte) passa per riferimento nella convenzione x64.
+        let f: unsafe extern "system" fn(GUID) -> u32 = std::mem::transmute(f);
+        f(GUID::from_u128(POWER_MODES[i].1)) == 0
+    }
+}
+
+// ---------- audio ----------
+fn endpoint(capture: bool) -> windows::core::Result<IAudioEndpointVolume> {
+    unsafe {
+        let e: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let d = e.GetDefaultAudioEndpoint(if capture { eCapture } else { eRender }, eConsole)?;
+        d.Activate(CLSCTX_ALL, None)
+    }
+}
+pub fn volume() -> Option<u32> {
+    unsafe { endpoint(false).ok()?.GetMasterVolumeLevelScalar().ok().map(|v| (v * 100.0).round() as u32) }
+}
+pub fn set_volume(v: u32) {
+    if let Ok(e) = endpoint(false) {
+        unsafe {
+            let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, std::ptr::null());
+        }
+    }
+}
+pub fn muted(capture: bool) -> Option<bool> {
+    unsafe { endpoint(capture).ok()?.GetMute().ok().map(|b| b.as_bool()) }
+}
+pub fn set_muted(capture: bool, m: bool) {
+    if let Ok(e) = endpoint(capture) {
+        unsafe {
+            let _ = e.SetMute(m, std::ptr::null());
+        }
+    }
+}
+
+// ---------- schermo ----------
+pub fn current_mode() -> Option<DEVMODEW> {
+    let mut m = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut m) }.as_bool().then_some(m)
+}
+/// Modi compatibili con quello attuale: stesso orientamento e profondità colore.
+pub fn modes() -> Vec<DEVMODEW> {
+    let Some(cur) = current_mode() else { return vec![] };
+    let portrait = cur.dmPelsHeight > cur.dmPelsWidth;
+    let mut out = vec![];
+    for i in 0.. {
+        let mut m = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+        if !unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_DISPLAY_SETTINGS_MODE(i), &mut m) }.as_bool() {
+            break;
+        }
+        if m.dmBitsPerPel == cur.dmBitsPerPel && (m.dmPelsHeight > m.dmPelsWidth) == portrait {
+            out.push(m);
+        }
+    }
+    out
+}
+/// `keep` salva nel registro; senza, un riavvio ripristina l'impostazione precedente.
+pub fn apply_mode(w: u32, h: u32, hz: u32, keep: bool) -> bool {
+    let Some(mut m) = current_mode() else { return false };
+    m.dmPelsWidth = w;
+    m.dmPelsHeight = h;
+    m.dmDisplayFrequency = hz;
+    m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    unsafe {
+        if ChangeDisplaySettingsExW(PCWSTR::null(), Some(&m), None, CDS_TEST, None) != DISP_CHANGE_SUCCESSFUL {
+            return false;
+        }
+        let flags = if keep { CDS_UPDATEREGISTRY } else { CDS_TYPE(0) };
+        ChangeDisplaySettingsExW(PCWSTR::null(), Some(&m), None, flags, None) == DISP_CHANGE_SUCCESSFUL
+    }
+}
+
+// ---------- azioni rapide ----------
+pub fn send_keys(keys: &[VIRTUAL_KEY]) {
+    let ev = |vk, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() },
+        },
+    };
+    let mut v: Vec<INPUT> = keys.iter().map(|&k| ev(k, false)).collect();
+    v.extend(keys.iter().rev().map(|&k| ev(k, true)));
+    unsafe {
+        SendInput(&v, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+pub fn open(target: &str) {
+    unsafe {
+        ShellExecuteW(HWND::default(), w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+    }
+}

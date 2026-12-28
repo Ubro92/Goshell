@@ -1,0 +1,521 @@
+//! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
+//! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
+use crate::settings::Settings;
+use crate::sys;
+use crate::ui::{self, Id, Item, Kind, Layout, Part};
+use std::time::{Duration, Instant};
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+pub enum Effect {
+    Hide,
+    Redraw,
+    /// Chiude la tendina e poi invia la scorciatoia.
+    KeysAfterClose(Vec<VIRTUAL_KEY>),
+    CheckUpdate,
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sub {
+    None,
+    Res,
+    Hz,
+    /// Conferma del nuovo modo video: (larghezza, altezza, hz) precedenti e nuovi.
+    Keep { old: (u32, u32, u32), new: (u32, u32, u32), until: Instant },
+    Customize,
+}
+
+#[derive(Clone, Copy)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Ok,
+    Back,
+    PrevTab,
+    NextTab,
+    Edit,
+}
+
+const QUICK: [(&str, &str, bool); 10] = [
+    ("stats", "Valori in tempo reale", true),
+    ("mode", "Modalità energetica", true),
+    ("bri", "Luminosità", true),
+    ("vol", "Volume", true),
+    ("mute", "Audio muto", true),
+    ("mic", "Microfono", true),
+    ("keys", "Tasti rapidi", true),
+    ("res", "Risoluzione", false),
+    ("hz", "Frequenza", false),
+    ("batt", "Disegno e batteria", true),
+];
+
+pub struct App {
+    pub settings: Settings,
+    pub effects: Vec<Effect>,
+    pub open: bool,
+    pub tab: usize,
+    pub sub: Sub,
+    pub focus: usize,
+    pub scroll: f32,
+    pub items: Vec<Item>,
+    pub layout: Layout,
+    pub cpu: sys::Cpu,
+    pub message: Option<(String, Instant)>,
+    pub follow_focus: bool,
+}
+
+impl App {
+    pub fn new(settings: Settings) -> Self {
+        App {
+            settings,
+            effects: vec![],
+            open: false,
+            tab: 0,
+            sub: Sub::None,
+            focus: 0,
+            scroll: 0.0,
+            items: vec![],
+            layout: Layout::default(),
+            cpu: Default::default(),
+            message: None,
+            follow_focus: false,
+        }
+    }
+
+    pub fn redraw(&mut self) {
+        self.effects.push(Effect::Redraw);
+    }
+
+    pub fn say(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), Instant::now() + Duration::from_secs(4)));
+        self.redraw();
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.sub {
+            Sub::None => ui::TABS[self.tab].1,
+            Sub::Res => "Risoluzione",
+            Sub::Hz => "Frequenza",
+            Sub::Keep { .. } => "Schermo",
+            Sub::Customize => "Personalizza Rapide",
+        }
+    }
+
+    /// Ordine e visibilità delle voci di Rapide, da "id:1,id:0,...".
+    fn quick(&self) -> Vec<(usize, bool)> {
+        let mut out: Vec<(usize, bool)> = vec![];
+        for part in self.settings.get("quick").unwrap_or("").split(',') {
+            let Some((id, on)) = part.split_once(':') else { continue };
+            if let Some(i) = QUICK.iter().position(|q| q.0 == id) {
+                if !out.iter().any(|o| o.0 == i) {
+                    out.push((i, on == "1"));
+                }
+            }
+        }
+        for (i, q) in QUICK.iter().enumerate() {
+            if !out.iter().any(|o| o.0 == i) {
+                out.push((i, q.2));
+            }
+        }
+        out
+    }
+    fn save_quick(&mut self, q: &[(usize, bool)]) {
+        let s: Vec<String> = q.iter().map(|&(i, on)| format!("{}:{}", QUICK[i].0, on as u8)).collect();
+        self.settings.set("quick", s.join(","));
+    }
+
+    fn quick_item(&self, key: &str, out: &mut Vec<Item>) {
+        use crate::icons as ic;
+        match key {
+            "stats" => {
+                let mut s = vec![(format!("{}%", self.cpu.percent), "CPU"), (format!("{}%", sys::ram_percent()), "RAM")];
+                if let Some((p, _)) = sys::battery() {
+                    s.push((format!("{p}%"), "Batteria"));
+                }
+                out.push(Item::new(Id::None, Kind::Stats(s), ""));
+            }
+            "mode" => out.push(
+                Item::new(Id::PowerMode, Kind::Seg { options: sys::POWER_MODES.iter().map(|m| m.0).collect(), sel: sys::power_mode() }, "Modalità energetica").icon(ic::LEAF),
+            ),
+            "bri" => {
+                if let Some(v) = sys::brightness() {
+                    out.push(Item::new(Id::Brightness, Kind::Slider { v, step: 5 }, "Luminosità").icon(ic::SUN));
+                }
+            }
+            "vol" => {
+                if let Some(v) = sys::volume() {
+                    out.push(Item::new(Id::Volume, Kind::Slider { v, step: 5 }, "Volume").icon(ic::SPEAKER));
+                }
+            }
+            "mute" => {
+                if let Some(m) = sys::muted(false) {
+                    out.push(Item::new(Id::Mute, Kind::Toggle(m), "Audio muto").icon(ic::MUTE));
+                }
+            }
+            "mic" => {
+                if let Some(m) = sys::muted(true) {
+                    out.push(Item::new(Id::Mic, Kind::Toggle(!m), "Microfono").icon(ic::SPEAKER));
+                }
+            }
+            "keys" => out.push(Item::new(
+                Id::None,
+                Kind::Tiles(vec![
+                    (Id::Keyboard, ic::KEYBOARD, "Tastiera"),
+                    (Id::Screenshot, ic::CAMERA, "Schermata"),
+                    (Id::Desktop, ic::FULLSCREEN, "Desktop"),
+                    (Id::Tasks, ic::WINDOWS, "Attività"),
+                ]),
+                "",
+            )),
+            "res" | "hz" => {
+                if let Some(m) = sys::current_mode() {
+                    out.push(if key == "res" {
+                        Item::new(Id::Res, Kind::Button(format!("{}×{} ›", m.dmPelsWidth, m.dmPelsHeight)), "Risoluzione").icon(ic::DESKTOP)
+                    } else {
+                        Item::new(Id::Hz, Kind::Button(format!("{} Hz ›", m.dmDisplayFrequency)), "Frequenza").icon(ic::SYNC)
+                    });
+                }
+            }
+            "batt" => out.push(Item::new(Id::None, Kind::Battery(sys::battery()), "")),
+            _ => {}
+        }
+    }
+
+    fn build(&self) -> Vec<Item> {
+        use crate::icons as ic;
+        let mut v = vec![];
+        match self.sub {
+            Sub::Customize => {
+                v.push(Item::info("A: mostra o nascondi", "Sinistra / destra: sposta su / giù"));
+                for (n, (i, on)) in self.quick().into_iter().enumerate() {
+                    v.push(Item::new(Id::Quick(n), Kind::Toggle(on), QUICK[i].1));
+                }
+            }
+            Sub::Res | Sub::Hz => {
+                let cur = sys::current_mode().map(|m| (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency)).unwrap_or_default();
+                let modes = sys::modes();
+                if self.sub == Sub::Res {
+                    let mut list: Vec<(u32, u32)> = modes.iter().map(|m| (m.dmPelsWidth, m.dmPelsHeight)).collect();
+                    list.sort_by(|a, b| b.cmp(a));
+                    list.dedup();
+                    for (w, h) in list {
+                        let mark = if (w, h) == (cur.0, cur.1) { "✓" } else { "" };
+                        v.push(Item::new(Id::PickRes(w, h), Kind::Button(mark.into()), format!("{w} × {h}")));
+                    }
+                } else {
+                    let mut list: Vec<u32> = modes.iter().filter(|m| (m.dmPelsWidth, m.dmPelsHeight) == (cur.0, cur.1)).map(|m| m.dmDisplayFrequency).collect();
+                    list.sort_by(|a, b| b.cmp(a));
+                    list.dedup();
+                    for hz in list {
+                        let mark = if hz == cur.2 { "✓" } else { "" };
+                        v.push(Item::new(Id::PickHz(hz), Kind::Button(mark.into()), format!("{hz} Hz")));
+                    }
+                }
+            }
+            Sub::Keep { new, until, .. } => {
+                let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+                v.push(Item::info("Mantenere le modifiche?", format!("{} × {} a {} Hz · ripristino fra {left} s", new.0, new.1, new.2)));
+                v.push(Item::new(Id::Keep, Kind::Button(String::new()), "Mantieni"));
+                v.push(Item::new(Id::Revert, Kind::Button(String::new()), "Ripristina"));
+            }
+            Sub::None => match self.tab {
+                0 => {
+                    for (i, on) in self.quick() {
+                        if on {
+                            self.quick_item(QUICK[i].0, &mut v);
+                        }
+                    }
+                }
+                1 => {
+                    self.quick_item("stats", &mut v);
+                    self.quick_item("mode", &mut v);
+                    v.push(Item::info("TDP e ventole: non ancora disponibili", "Serve prima verificare modello e BIOS"));
+                }
+                2 => {
+                    self.quick_item("bri", &mut v);
+                    self.quick_item("res", &mut v);
+                    self.quick_item("hz", &mut v);
+                    v.push(Item::new(Id::DisplaySettings, Kind::Button("›".into()), "Impostazioni schermo di Windows").icon(ic::SETTINGS));
+                }
+                _ => {
+                    v.push(Item::header("Goshell"));
+                    v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart()), "Avvia con Windows").icon(ic::POWER));
+                    v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Scorciatoia da tastiera: Ctrl+Alt+G").icon(ic::GAMES));
+                    v.push(Item::new(Id::Update, Kind::Button(format!("v{} ›", crate::update::CURRENT)), "Cerca aggiornamenti").icon(ic::SYNC));
+                    v.push(Item::header("Windows"));
+                    v.push(Item::new(Id::GameBar, Kind::Toggle(sys::gamebar_disabled()), "Disattiva Game Bar").desc("Si perde anche la sua registrazione").icon(ic::CLOSE));
+                    let form = match sys::device_form() {
+                        Some(0x2E) => "Handheld (0x2E): rotazione disattivata".to_string(),
+                        Some(f) => format!("0x{f:02X}"),
+                        None => "Non impostato".to_string(),
+                    };
+                    v.push(Item::info("Tipo di dispositivo (DeviceForm)", form));
+                    v.push(Item::new(Id::Quit, Kind::Button(String::new()), "Esci da Goshell").icon(ic::POWER));
+                }
+            },
+        }
+        v
+    }
+
+    pub fn refresh(&mut self) {
+        self.items = self.build();
+        let count: usize = self.items.iter().map(|i| match &i.kind {
+            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery(_) => 0,
+            Kind::Tiles(t) => t.len(),
+            _ => 1,
+        }).sum();
+        self.focus = self.focus.min(count.saturating_sub(1));
+        self.redraw();
+    }
+
+    fn focused(&self) -> Option<(usize, usize)> {
+        self.layout.focus.get(self.focus).copied()
+    }
+
+    pub fn set_tab(&mut self, t: usize) {
+        self.cancel_keep();
+        self.tab = t % ui::TABS.len();
+        self.sub = Sub::None;
+        self.focus = 0;
+        self.scroll = 0.0;
+        self.refresh();
+    }
+
+    fn set_sub(&mut self, s: Sub) {
+        self.sub = s;
+        self.focus = 0;
+        self.scroll = 0.0;
+        self.follow_focus = true;
+    }
+
+    pub fn cancel_keep(&mut self) {
+        if let Sub::Keep { old, .. } = self.sub {
+            sys::apply_mode(old.0, old.1, old.2, false);
+            self.set_sub(Sub::None);
+        }
+    }
+
+    fn pick_mode(&mut self, w: Option<(u32, u32)>, hz: Option<u32>) {
+        let Some(m) = sys::current_mode() else { return };
+        let old = (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency);
+        let size = w.unwrap_or((old.0, old.1));
+        let mut hz = hz.unwrap_or(old.2);
+        // la frequenza attuale può non esistere alla nuova risoluzione
+        let rates: Vec<u32> = sys::modes().iter().filter(|m| (m.dmPelsWidth, m.dmPelsHeight) == size).map(|m| m.dmDisplayFrequency).collect();
+        if !rates.contains(&hz) {
+            hz = rates.into_iter().max().unwrap_or(hz);
+        }
+        let new = (size.0, size.1, hz);
+        if new == old {
+            self.set_sub(Sub::None);
+        } else if sys::apply_mode(new.0, new.1, new.2, false) {
+            self.set_sub(Sub::Keep { old, new, until: Instant::now() + Duration::from_secs(15) });
+        } else {
+            self.say("Modalità non accettata dal driver");
+        }
+    }
+
+    fn toggle_gamebar(&mut self) {
+        let off = !sys::gamebar_disabled();
+        for (n, (key, name)) in sys::GAMEBAR.iter().enumerate() {
+            let backup = format!("gamebar{n}");
+            if off {
+                let old = sys::reg_dword(HKEY_CURRENT_USER, key, name).map_or("-".into(), |v| v.to_string());
+                self.settings.set(&backup, old);
+                sys::reg_set_dword(HKEY_CURRENT_USER, key, name, 0);
+            } else {
+                match self.settings.get(&backup).and_then(|v| v.parse::<u32>().ok()) {
+                    Some(v) if v != 0 => {
+                        sys::reg_set_dword(HKEY_CURRENT_USER, key, name, v);
+                    }
+                    _ => sys::reg_delete(HKEY_CURRENT_USER, key, name),
+                }
+            }
+        }
+        self.say("Game Bar: effetto dal prossimo accesso a Windows");
+    }
+
+    fn set_slider(&mut self, id: Id, v: u32) {
+        match id {
+            Id::Brightness => sys::set_brightness(v),
+            Id::Volume => sys::set_volume(v),
+            _ => {}
+        }
+    }
+
+    fn activate(&mut self, id: Id) {
+        match id {
+            Id::Mute => sys::set_muted(false, !sys::muted(false).unwrap_or(false)),
+            Id::Mic => sys::set_muted(true, !sys::muted(true).unwrap_or(false)),
+            Id::Res => self.set_sub(Sub::Res),
+            Id::Hz => self.set_sub(Sub::Hz),
+            Id::PickRes(w, h) => self.pick_mode(Some((w, h)), None),
+            Id::PickHz(hz) => self.pick_mode(None, Some(hz)),
+            Id::Keep => {
+                if let Sub::Keep { new, .. } = self.sub {
+                    sys::apply_mode(new.0, new.1, new.2, true);
+                    self.set_sub(Sub::None);
+                }
+            }
+            Id::Revert => self.cancel_keep(),
+            Id::Keyboard => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)])),
+            Id::Screenshot => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_SNAPSHOT])),
+            Id::Desktop => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VIRTUAL_KEY(b'D' as u16)])),
+            Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
+            Id::DisplaySettings => {
+                sys::open("ms-settings:display");
+                self.effects.push(Effect::Hide);
+            }
+            Id::Autostart => {
+                if !sys::set_autostart(!sys::autostart()) {
+                    self.say("Impossibile modificare l'avvio automatico");
+                }
+            }
+            Id::Combo => {
+                let v = !self.settings.flag("combo", true);
+                self.settings.set("combo", v as u8);
+            }
+            Id::GameBar => self.toggle_gamebar(),
+            Id::Update => {
+                self.say("Controllo in corso…");
+                self.effects.push(Effect::CheckUpdate);
+            }
+            Id::Quit => self.effects.push(Effect::Quit),
+            Id::Quick(n) => {
+                let mut q = self.quick();
+                if let Some(e) = q.get_mut(n) {
+                    e.1 = !e.1;
+                }
+                self.save_quick(&q);
+            }
+            Id::PowerMode | Id::Brightness | Id::Volume | Id::None => {}
+        }
+    }
+
+    fn adjust(&mut self, dir: i32) {
+        let Some((row, _)) = self.focused() else { return };
+        let Some(item) = self.items.get(row) else { return };
+        let id = item.id;
+        match &item.kind {
+            Kind::Slider { v, step } => {
+                let v = (*v as i32 + dir * *step as i32).clamp(0, 100) as u32;
+                self.set_slider(id, v);
+            }
+            Kind::Seg { options, sel } => {
+                let n = options.len() as i32;
+                let i = sel.map_or(0, |s| (s as i32 + dir).clamp(0, n - 1)) as usize;
+                self.pick_segment(id, i);
+            }
+            _ => {
+                if let Id::Quick(n) = id {
+                    let mut q = self.quick();
+                    let to = n as i32 + dir;
+                    if to >= 0 && (to as usize) < q.len() {
+                        q.swap(n, to as usize);
+                        self.save_quick(&q);
+                        self.focus = to as usize;
+                        self.follow_focus = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn pick_segment(&mut self, id: Id, i: usize) {
+        if id == Id::PowerMode && !sys::set_power_mode(i) {
+            self.say("Windows non ha accettato la modalità");
+        }
+    }
+
+    fn ok(&mut self) {
+        let Some((row, k)) = self.focused() else { return };
+        let Some(item) = self.items.get(row) else { return };
+        match &item.kind {
+            Kind::Tiles(t) => {
+                if let Some(t) = t.get(k) {
+                    self.activate(t.0);
+                }
+            }
+            Kind::Seg { options, sel } => {
+                let (id, i) = (item.id, sel.map_or(0, |s| (s + 1) % options.len()));
+                self.pick_segment(id, i);
+            }
+            _ => self.activate(item.id),
+        }
+    }
+
+    pub fn nav(&mut self, n: Nav) {
+        let count = self.layout.focus.len();
+        match n {
+            Nav::Up | Nav::Down => {
+                if count > 0 {
+                    let d = if matches!(n, Nav::Up) { count - 1 } else { 1 };
+                    self.focus = (self.focus + d) % count;
+                    self.follow_focus = true;
+                }
+            }
+            Nav::Left | Nav::Right => {
+                let d = if matches!(n, Nav::Left) { -1 } else { 1 };
+                // nella griglia sinistra/destra spostano il fuoco
+                match self.focused().and_then(|(r, _)| self.items.get(r)) {
+                    Some(Item { kind: Kind::Tiles(_), .. }) => {
+                        self.focus = (self.focus as i32 + d).clamp(0, count as i32 - 1) as usize;
+                    }
+                    _ => self.adjust(d),
+                }
+            }
+            Nav::Ok => self.ok(),
+            Nav::Back => match self.sub {
+                Sub::None => self.effects.push(Effect::Hide),
+                Sub::Keep { .. } => self.cancel_keep(),
+                _ => self.set_sub(Sub::None),
+            },
+            Nav::PrevTab => return self.set_tab(self.tab + ui::TABS.len() - 1),
+            Nav::NextTab => return self.set_tab(self.tab + 1),
+            Nav::Edit => {
+                if self.tab == 0 {
+                    let s = if self.sub == Sub::Customize { Sub::None } else { Sub::Customize };
+                    self.cancel_keep();
+                    self.set_sub(s);
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// Tocco o clic. `frac` è la posizione sul cursore, se si tocca un cursore.
+    pub fn press(&mut self, focus: usize, part: Part, frac: f32) {
+        self.focus = focus;
+        let Some((row, _)) = self.focused() else { return };
+        let Some(item) = self.items.get(row) else { return };
+        let id = item.id;
+        match part {
+            Part::Seg(i) => self.pick_segment(id, i),
+            Part::Slider => self.set_slider(id, (frac.clamp(0.0, 1.0) * 100.0).round() as u32),
+            Part::Body => {
+                if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. }) {
+                    self.ok();
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// Ogni secondo mentre la tendina è aperta.
+    pub fn tick(&mut self) {
+        self.cpu.sample();
+        if let Sub::Keep { until, .. } = self.sub {
+            if Instant::now() >= until {
+                self.cancel_keep();
+                self.say("Impostazione precedente ripristinata");
+            }
+        }
+        if self.message.as_ref().is_some_and(|m| Instant::now() >= m.1) {
+            self.message = None;
+        }
+        self.refresh();
+    }
+}

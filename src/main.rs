@@ -1,0 +1,620 @@
+//! Goshell: menu laterale leggero per handheld Windows.
+#![windows_subsystem = "windows"]
+
+mod app;
+mod draw;
+mod icons;
+mod pad;
+mod settings;
+mod svg;
+mod sys;
+mod ui;
+mod update;
+
+use app::{App, Effect, Nav};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const WM_UPDATE: u32 = WM_APP + 2;
+const WM_SHOWDRAWER: u32 = WM_APP + 3;
+const TIMER_PAD: usize = 1;
+const TIMER_TICK: usize = 2;
+const TIMER_KEYS: usize = 3;
+const WIDTH: f32 = 460.0;
+
+/// Stato della finestra aperta (tutto liberato alla chiusura).
+struct Drawer {
+    hwnd: HWND,
+    canvas: draw::Canvas,
+    theme: ui::Theme,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Touch {
+    x: f32,
+    y: f32,
+    scroll: f32,
+    hit: Option<(ui::Hit, f32, f32)>,
+    dragging: bool,
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static DRAWER: RefCell<Option<Drawer>> = const { RefCell::new(None) };
+    static PAD: RefCell<pad::Pad> = RefCell::new(Default::default());
+    static TOUCH: Cell<Option<Touch>> = const { Cell::new(None) };
+    static KEYS: RefCell<Vec<VIRTUAL_KEY>> = const { RefCell::new(Vec::new()) };
+    static MAIN: Cell<HWND> = Cell::new(HWND::default());
+    static PREVIOUS: Cell<HWND> = Cell::new(HWND::default());
+    static MUTEX: Cell<HANDLE> = Cell::new(HANDLE::default());
+}
+
+/// Modifica lo stato, poi esegue gli effetti richiesti.
+fn with_app(f: impl FnOnce(&mut App)) {
+    let effects = APP.with(|a| {
+        let mut a = a.try_borrow_mut().ok()?;
+        let app = a.as_mut()?;
+        f(app);
+        Some(std::mem::take(&mut app.effects))
+    });
+    for e in effects.into_iter().flatten() {
+        run(e);
+    }
+}
+
+fn drawer_hwnd() -> Option<HWND> {
+    DRAWER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d.hwnd)))
+}
+
+fn run(e: Effect) {
+    match e {
+        Effect::Hide => hide(),
+        Effect::Redraw => {
+            if let Some(h) = drawer_hwnd() {
+                unsafe {
+                    let _ = InvalidateRect(h, None, false);
+                }
+            }
+        }
+        Effect::KeysAfterClose(k) => {
+            hide();
+            KEYS.with(|x| *x.borrow_mut() = k);
+            unsafe {
+                SetTimer(MAIN.get(), TIMER_KEYS, 250, None);
+            }
+        }
+        Effect::CheckUpdate => check_update(),
+        Effect::Quit => unsafe {
+            hide();
+            let _ = DestroyWindow(MAIN.get());
+        },
+    }
+}
+
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+fn check_update() {
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let main = MAIN.get().0 as isize;
+    std::thread::spawn(move || {
+        let result = Box::into_raw(Box::new(update::run()));
+        unsafe {
+            if PostMessageW(HWND(main as *mut c_void), WM_UPDATE, WPARAM(0), LPARAM(result as isize)).is_err() {
+                drop(Box::from_raw(result));
+            }
+        }
+    });
+}
+
+fn update_result(o: update::Outcome) {
+    use update::Outcome::*;
+    // dopo un'installazione non si controlla di nuovo: si sta per riavviare
+    if !matches!(o, Installed(_)) {
+        CHECKING.store(false, Ordering::SeqCst);
+    }
+    let text = match o {
+        UpToDate => format!("Sei già alla versione più recente (v{})", update::CURRENT),
+        NoRelease => "Nessuna versione pubblicata sul repo".into(),
+        Failed(e) => format!("Aggiornamento non riuscito: {e}"),
+        Installed(tag) => return restart(&tag),
+    };
+    if drawer_hwnd().is_none() {
+        balloon(&text);
+    } else {
+        with_app(|a| a.say(text));
+    }
+}
+
+fn restart(tag: &str) {
+    let open = drawer_hwnd().is_some();
+    // prima si chiude: la finestra vecchia non deve togliere il fuoco a quella nuova
+    hide();
+    unsafe {
+        // il nuovo processo deve poter prendere il posto di questo
+        let _ = CloseHandle(MUTEX.replace(HANDLE::default()));
+    }
+    // dopo la rinomina si riusa il nome originale
+    let child = std::env::current_exe().ok().map(|p| p.with_extension("exe")).and_then(|p| {
+        std::process::Command::new(p).arg("--updated").arg(if open { "--show" } else { "--hidden" }).spawn().ok()
+    });
+    match child {
+        Some(c) => {
+            unsafe {
+                let _ = AllowSetForegroundWindow(c.id());
+            }
+            run(Effect::Quit);
+        }
+        None => balloon(&format!("Aggiornato a {tag}: riavvia Goshell")),
+    }
+}
+
+// ---------- icona nell'area di notifica ----------
+fn make_icon() -> HICON {
+    const S: i32 = 32;
+    let (r, g, b) = sys::accent(false);
+    let mut color = vec![0u8; (S * S * 4) as usize];
+    for y in 0..S {
+        for x in 0..S {
+            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
+            let d = (dx * dx + dy * dy).sqrt();
+            // una "G": anello aperto a destra in alto, con la barretta centrale
+            let ring = (8.0..=14.0).contains(&d) && !(dx > 0.0 && dy < 0.0 && dy > -8.0);
+            let bar = dx >= 0.0 && dx <= 13.0 && (0.0..=5.0).contains(&dy);
+            if ring || bar {
+                let i = ((y * S + x) * 4) as usize;
+                color[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+    }
+    let mask = vec![0u8; (S * S / 8) as usize];
+    unsafe { CreateIcon(HINSTANCE::default(), S, S, 1, 32, mask.as_ptr(), color.as_ptr()).unwrap_or_default() }
+}
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
+}
+fn copy_to(dst: &mut [u16], s: &str) {
+    let n = dst.len() - 1;
+    for (d, c) in dst.iter_mut().zip(s.encode_utf16().take(n).chain(std::iter::once(0))) {
+        *d = c;
+    }
+}
+fn add_tray(hwnd: HWND) {
+    let mut d = tray_data(hwnd);
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = WM_TRAY;
+    d.hIcon = make_icon();
+    copy_to(&mut d.szTip, "Goshell");
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &d);
+    }
+}
+fn balloon(text: &str) {
+    let mut d = tray_data(MAIN.get());
+    d.uFlags = NIF_INFO;
+    copy_to(&mut d.szInfoTitle, "Goshell");
+    copy_to(&mut d.szInfo, text);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+fn tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(m) = CreatePopupMenu() else { return };
+        let auto = if sys::autostart() { MF_CHECKED } else { MF_UNCHECKED };
+        let _ = AppendMenuW(m, MF_STRING, 1, w!("Apri"));
+        let _ = AppendMenuW(m, MF_STRING | auto, 2, w!("Avvia con Windows"));
+        let _ = AppendMenuW(m, MF_STRING, 3, w!("Cerca aggiornamenti"));
+        let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(m, MF_STRING, 4, w!("Esci"));
+        let mut p = POINT::default();
+        let _ = GetCursorPos(&mut p);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None);
+        let _ = DestroyMenu(m);
+        match cmd.0 {
+            1 => show(),
+            2 => {
+                sys::set_autostart(!sys::autostart());
+                with_app(|a| {
+                    if a.open {
+                        a.refresh()
+                    }
+                });
+            }
+            3 => check_update(),
+            4 => run(Effect::Quit),
+            _ => {}
+        }
+    }
+}
+
+// ---------- tendina ----------
+/// Riquadro in pixel: a destra dell'area di lavoro, con 10 DIP di margine.
+fn placement() -> (i32, i32, i32, i32) {
+    unsafe {
+        let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        let k = dx as f32 / 96.0;
+        let r = info.rcWork;
+        let margin = (10.0 * k) as i32;
+        let w = ((WIDTH * k) as i32).min(r.right - r.left - 2 * margin);
+        (r.right - w - margin, r.top + margin, w, r.bottom - r.top - 2 * margin)
+    }
+}
+
+fn show() {
+    if let Some(h) = drawer_hwnd() {
+        unsafe {
+            let _ = SetForegroundWindow(h);
+        }
+        return;
+    }
+    let (x, y, width, height) = placement();
+    unsafe {
+        PREVIOUS.set(GetForegroundWindow());
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("GoshellDrawer"), w!("Goshell"), WS_POPUP,
+            x, y, width, height, None, None, instance, None) else { return };
+        let round = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
+        let light = sys::light_theme();
+        let dark = BOOL(!light as i32);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
+        let Ok(canvas) = draw::Canvas::new(hwnd) else {
+            let _ = DestroyWindow(hwnd);
+            return;
+        };
+        let theme = ui::Theme::new(light, sys::accent(light));
+        DRAWER.with(|d| *d.borrow_mut() = Some(Drawer { hwnd, canvas, theme }));
+        with_app(|a| {
+            a.open = true;
+            a.message = None;
+            a.cpu.sample();
+            a.set_tab(0);
+        });
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // Aperta dal controller, Windows negherebbe il primo piano: un movimento
+        // del mouse nullo conta come input recente di questo processo.
+        let nothing = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+        SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(hwnd);
+        SetTimer(MAIN.get(), TIMER_TICK, 1000, None);
+        SetTimer(MAIN.get(), TIMER_PAD, 33, None);
+    }
+}
+
+fn hide() {
+    let Some(d) = DRAWER.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.take())) else { return };
+    with_app(|a| {
+        a.cancel_keep();
+        a.open = false;
+        a.items = vec![];
+        a.layout = Default::default();
+        a.effects.clear();
+    });
+    TOUCH.set(None);
+    let hwnd = d.hwnd;
+    drop(d);
+    unsafe {
+        // il fuoco torna al gioco solo se era ancora nostro
+        if GetForegroundWindow() == hwnd {
+            let _ = SetForegroundWindow(PREVIOUS.get());
+        }
+        let _ = DestroyWindow(hwnd);
+        let _ = KillTimer(MAIN.get(), TIMER_TICK);
+        SetTimer(MAIN.get(), TIMER_PAD, 100, None);
+    }
+}
+
+fn paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    unsafe { BeginPaint(hwnd, &mut ps) };
+    APP.with(|a| {
+        DRAWER.with(|d| {
+            let (Ok(mut a), Ok(mut d)) = (a.try_borrow_mut(), d.try_borrow_mut()) else { return };
+            let (Some(app), Some(dr)) = (a.as_mut(), d.as_mut()) else { return };
+            let size = unsafe { dr.canvas.rt.GetSize() };
+            let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
+            // due passate al massimo: la seconda se il fuoco era fuori vista
+            for _ in 0..2 {
+                let view = ui::View {
+                    tab: app.tab,
+                    title: app.title(),
+                    clock: clock.clone(),
+                    items: &app.items,
+                    focus: app.focus,
+                    scroll: app.scroll,
+                    edit_button: app.tab == 0 && app.sub == app::Sub::None,
+                    message: app.message.as_ref().map(|m| m.0.as_str()),
+                };
+                unsafe { dr.canvas.rt.BeginDraw() };
+                app.layout = ui::paint(&mut dr.canvas, &dr.theme, &view, size.width, size.height);
+                unsafe {
+                    let _ = dr.canvas.rt.EndDraw(None, None);
+                }
+                let mut scroll = app.scroll.min(app.layout.max_scroll);
+                if std::mem::take(&mut app.follow_focus) {
+                    let row = app.layout.hits.iter().find(|h| matches!(h.1, ui::Hit::Row { focus, .. } if focus == app.focus));
+                    let bottom = size.height - 60.0;
+                    match row {
+                        _ if app.focus == 0 => scroll = 0.0,
+                        Some((r, _)) if r.y <= 99.0 => scroll = (scroll - 80.0).max(0.0),
+                        Some((r, _)) if r.y + r.h >= bottom - 1.0 => scroll = (scroll + 80.0).min(app.layout.max_scroll),
+                        None => scroll = (app.layout.max_scroll * app.focus as f32 / app.layout.focus.len().max(1) as f32).round(),
+                        _ => {}
+                    }
+                }
+                if (scroll - app.scroll).abs() < 0.5 {
+                    break;
+                }
+                app.scroll = scroll;
+            }
+        })
+    });
+    unsafe {
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// Coordinate del mouse in DIP.
+fn point(hwnd: HWND, lp: LPARAM) -> (f32, f32) {
+    let k = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
+    ((lp.0 & 0xffff) as i16 as f32 / k, ((lp.0 >> 16) & 0xffff) as i16 as f32 / k)
+}
+
+fn press(hit: ui::Hit, x: f32, track: Option<(f32, f32)>) {
+    with_app(|a| match hit {
+        ui::Hit::Tab(t) => a.set_tab(t),
+        ui::Hit::Edit => a.nav(Nav::Edit),
+        ui::Hit::Row { focus, part } => {
+            let frac = track.map_or(0.0, |(tx, tw)| (x - tx) / tw);
+            a.press(focus, part, frac);
+        }
+    });
+}
+
+fn track_of(focus: usize) -> Option<(f32, f32)> {
+    APP.with(|a| a.try_borrow().ok()?.as_ref()?.layout.tracks.iter().find(|t| t.0 == focus).map(|t| (t.1.x, t.1.w)))
+}
+
+unsafe extern "system" fn drawer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => paint(hwnd),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
+            // si chiude dopo, fuori dal cambio di attivazione
+            let _ = PostMessageW(MAIN.get(), WM_SHOWDRAWER, WPARAM(1), LPARAM(hwnd.0 as isize));
+        }
+        WM_KEYDOWN => {
+            let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+            let nav = match VIRTUAL_KEY(wp.0 as u16) {
+                VK_UP => Some(Nav::Up),
+                VK_DOWN => Some(Nav::Down),
+                VK_LEFT => Some(Nav::Left),
+                VK_RIGHT => Some(Nav::Right),
+                VK_RETURN | VK_SPACE => Some(Nav::Ok),
+                VK_ESCAPE | VK_BACK => Some(Nav::Back),
+                VK_TAB => Some(if shift { Nav::PrevTab } else { Nav::NextTab }),
+                VIRTUAL_KEY(0x51) => Some(Nav::PrevTab),
+                VIRTUAL_KEY(0x45) => Some(Nav::NextTab),
+                VIRTUAL_KEY(0x59) => Some(Nav::Edit),
+                _ => None,
+            };
+            if let Some(n) = nav {
+                with_app(|a| a.nav(n));
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = point(hwnd, lp);
+            let (hit, scroll) = APP.with(|a| {
+                let a = a.try_borrow().ok();
+                let app = a.as_ref().and_then(|a| a.as_ref());
+                let hit = app.and_then(|a| a.layout.hits.iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1));
+                (hit, app.map_or(0.0, |a| a.scroll))
+            });
+            SetCapture(hwnd);
+            let slider = matches!(hit, Some(ui::Hit::Row { part: ui::Part::Slider, .. }));
+            TOUCH.set(Some(Touch { x, y, scroll, hit: hit.map(|h| (h, x, y)), dragging: false }));
+            if let (true, Some(h @ ui::Hit::Row { focus, .. })) = (slider, hit) {
+                press(h, x, track_of(focus));
+            }
+        }
+        WM_MOUSEMOVE => {
+            if let Some(mut t) = TOUCH.get() {
+                let (x, y) = point(hwnd, lp);
+                match t.hit {
+                    Some((h @ ui::Hit::Row { focus, part: ui::Part::Slider }, ..)) => press(h, x, track_of(focus)),
+                    _ => {
+                        if t.dragging || (y - t.y).abs() > 10.0 || (x - t.x).abs() > 24.0 {
+                            t.dragging = true;
+                            TOUCH.set(Some(t));
+                            with_app(|a| {
+                                a.scroll = (t.scroll + t.y - y).clamp(0.0, a.layout.max_scroll);
+                                a.redraw();
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        WM_LBUTTONUP => {
+            let t = TOUCH.take();
+            let _ = ReleaseCapture();
+            if let Some(Touch { hit: Some((h, x, _)), dragging: false, .. }) = t {
+                if !matches!(h, ui::Hit::Row { part: ui::Part::Slider, .. }) {
+                    press(h, x, None);
+                }
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+            with_app(|a| {
+                a.scroll = (a.scroll - delta * 60.0).clamp(0.0, a.layout.max_scroll);
+                a.redraw();
+            });
+        }
+        WM_CLOSE => hide(),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    static TASKBAR: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let taskbar = *TASKBAR.get_or_init(|| RegisterWindowMessageW(w!("TaskbarCreated")));
+    match msg {
+        WM_TIMER => match wp.0 {
+            TIMER_PAD => {
+                let open = drawer_hwnd().is_some();
+                let combo_on = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("combo", true))).unwrap_or(true));
+                // chiusa e senza combinazione: nessuna lettura dei controller
+                if !open && !combo_on {
+                    return LRESULT(0);
+                }
+                let ev = PAD.with(|p| p.borrow_mut().poll(open));
+                if ev.combo && combo_on {
+                    if open {
+                        hide();
+                    } else {
+                        show();
+                    }
+                }
+                for n in ev.nav {
+                    if drawer_hwnd().is_some() {
+                        with_app(|a| a.nav(n));
+                    }
+                }
+            }
+            TIMER_TICK => with_app(|a| a.tick()),
+            TIMER_KEYS => {
+                let _ = KillTimer(hwnd, TIMER_KEYS);
+                sys::send_keys(&KEYS.with(|k| std::mem::take(&mut *k.borrow_mut())));
+            }
+            _ => {}
+        },
+        WM_HOTKEY => {
+            if drawer_hwnd().is_some() {
+                hide();
+            } else {
+                show();
+            }
+        }
+        WM_SHOWDRAWER => {
+            if wp.0 == 0 {
+                show();
+            } else if drawer_hwnd().is_some_and(|h| h.0 as isize == lp.0 && GetForegroundWindow() != h) {
+                // durante la conferma del modo video non si chiude
+                let keep = APP.with(|a| a.try_borrow().map_or(true, |a| a.as_ref().is_some_and(|a| matches!(a.sub, app::Sub::Keep { .. }))));
+                if !keep {
+                    hide();
+                }
+            }
+        }
+        WM_TRAY => match lp.0 as u32 {
+            WM_LBUTTONUP => show(),
+            WM_RBUTTONUP => tray_menu(hwnd),
+            _ => {}
+        },
+        WM_UPDATE => update_result(*Box::from_raw(lp.0 as *mut update::Outcome)),
+        WM_DISPLAYCHANGE => {
+            if let Some(h) = drawer_hwnd() {
+                let (x, y, w, height) = placement();
+                let _ = SetWindowPos(h, HWND_TOPMOST, x, y, w, height, SWP_NOACTIVATE);
+                DRAWER.with(|d| {
+                    if let Some(d) = d.borrow().as_ref() {
+                        let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: w as u32, height: height as u32 };
+                        let _ = d.canvas.rt.Resize(&size);
+                    }
+                });
+                let _ = InvalidateRect(h, None, false);
+            }
+        }
+        WM_ENDSESSION if wp.0 != 0 => with_app(|a| a.cancel_keep()),
+        WM_DESTROY => {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+            PostQuitMessage(0);
+        }
+        m if m == taskbar => add_tray(hwnd),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
+    unsafe {
+        // una sola istanza; dopo un aggiornamento si attende che la vecchia esca
+        let mut first = false;
+        for _ in 0..if has("--updated") { 30 } else { 1 } {
+            let Ok(m) = CreateMutexW(None, true, w!("Local\\Goshell")) else { return };
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                MUTEX.set(m);
+                first = true;
+                break;
+            }
+            let _ = CloseHandle(m);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !first {
+            if let Ok(h) = FindWindowW(w!("GoshellMain"), PCWSTR::null()) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(h, WM_SHOWDRAWER, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        update::cleanup();
+        sys::refresh_autostart();
+
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        for (name, proc) in [(w!("GoshellMain"), main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (w!("GoshellDrawer"), drawer_proc)] {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                hInstance: instance.into(),
+                lpszClassName: name,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+        }
+        APP.with(|a| *a.borrow_mut() = Some(App::new(settings::Settings::load())));
+        let Ok(main) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("GoshellMain"), w!("Goshell"), WS_POPUP, 0, 0, 0, 0, None, None, instance, None) else { return };
+        MAIN.set(main);
+        add_tray(main);
+        let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
+        SetTimer(main, TIMER_PAD, 100, None);
+        // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
+        if !has("--hidden") {
+            show();
+        }
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

@@ -1,0 +1,64 @@
+name: build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - name: Prova di avvio e memoria
+        shell: pwsh
+        run: |
+          foreach ($mode in "--hidden", "--show") {
+            $p = Start-Process target/release/goshell.exe -ArgumentList $mode -PassThru
+            Start-Sleep 10
+            $p.Refresh()
+            if ($p.HasExited) { throw "goshell si è chiuso ($mode)" }
+            $line = "{0}: working set {1:N1} MB, memoria privata {2:N1} MB, CPU {3:N2} s in 10 s" -f $mode, ($p.WorkingSet64/1MB), ($p.PrivateMemorySize64/1MB), $p.TotalProcessorTime.TotalSeconds
+            Write-Output $line
+            Write-Output "::notice::$line"
+            Stop-Process $p
+            Start-Sleep 2
+          }
+      - name: Impronta
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash target/release/goshell.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  goshell.exe" | Out-File target/release/goshell.exe.sha256 -Encoding ascii
+      - uses: actions/upload-artifact@v4
+        with:
+          name: goshell
+          path: |
+            target/release/goshell.exe
+            target/release/goshell.exe.sha256
+  release:
+    # pubblica una Release quando la versione in Cargo.toml non esiste ancora
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: goshell
+          path: out
+      - run: |
+          tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "La release $tag esiste già"
+          else
+            gh release create "$tag" out/goshell.exe out/goshell.exe.sha256 --target "$GITHUB_SHA" --title "Goshell $tag" --generate-notes
+          fi
