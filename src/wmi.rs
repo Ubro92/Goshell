@@ -101,7 +101,13 @@ mod tests {
             wmi.svc.ExecMethod(&BSTR::from("StdRegProv"), &BSTR::from("GetDWORDValue"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&p), Some(&mut result), None).unwrap();
             assert_eq!(number(&result.unwrap(), "uValue"), Some(10));
         }
-        // stessa strada usata per Lenovo: un metodo senza parametri d'ingresso
-        assert_eq!(wmi.call("StdRegProv", "StdRegProv", "CheckAccess", &[("hDefKey", 0x8000_0002)], Some("ReturnValue")).map(|r| r.is_some()).ok(), Some(true));
+        // `call`, la strada usata per Lenovo: un uint32 in ingresso (come SetSmartFanMode)...
+        let cim = Wmi::connect("ROOT\\CIMV2").unwrap();
+        let me = format!("Win32_Process.Handle=\"{}\"", std::process::id());
+        let normal = cim.call("Win32_Process", &me, "SetPriority", &[("Priority", 32)], Some("ReturnValue"));
+        assert_eq!(normal.unwrap(), Some(0));
+        // ... e nessun ingresso con un valore in uscita (come GetSmartFanMode)
+        let rights = cim.call("__SystemSecurity", "__SystemSecurity=@", "GetCallerAccessRights", &[], Some("rights"));
+        assert!(rights.unwrap().is_some());
     }
 }
