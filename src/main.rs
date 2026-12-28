@@ -3,8 +3,10 @@
 
 mod app;
 mod draw;
+mod hid;
 mod icons;
 mod lenovo;
+mod lights;
 mod pad;
 mod settings;
 mod svg;
@@ -36,6 +38,7 @@ const WM_SHOWDRAWER: u32 = WM_APP + 3;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
+const TIMER_LIGHTS: usize = 4;
 const WIDTH: f32 = 460.0;
 
 /// Stato della finestra aperta (tutto liberato alla chiusura).
@@ -101,6 +104,9 @@ fn run(e: Effect) {
         }
         Effect::CheckUpdate => check_update(),
         Effect::Elevate => elevate(),
+        Effect::Lights => unsafe {
+            SetTimer(MAIN.get(), TIMER_LIGHTS, 150, None);
+        },
         Effect::Quit => unsafe {
             hide();
             let _ = DestroyWindow(MAIN.get());
@@ -289,6 +295,25 @@ fn tray_menu(hwnd: HWND) {
     }
 }
 
+/// Riapplica le luci scelte in Goshell; non tocca nulla se non sono mai state impostate.
+fn apply_lights() {
+    let mut ok = true;
+    with_app(|a| {
+        if !lights::Config::managed(&a.settings) {
+            return;
+        }
+        let c = lights::Config::load(&a.settings);
+        // a tendina chiusa il dispositivo si apre solo per il tempo necessario
+        let temporary = if a.lights.is_none() { lights::Lights::open() } else { None };
+        if let Some(l) = a.lights.as_ref().or(temporary.as_ref()) {
+            ok = l.apply(&c);
+        }
+    });
+    if !ok && drawer_hwnd().is_some() {
+        with_app(|a| a.say("Il controller non ha accettato le luci"));
+    }
+}
+
 // ---------- tendina ----------
 /// Riquadro in pixel: a destra dell'area di lavoro, con 10 DIP di margine.
 fn placement() -> (i32, i32, i32, i32) {
@@ -355,6 +380,7 @@ fn hide() {
         a.open = false;
         a.items = vec![];
         a.lenovo = None;
+        a.lights = None;
         a.layout = Default::default();
         a.effects.clear();
     });
@@ -553,6 +579,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             TIMER_TICK => with_app(|a| a.tick()),
+            TIMER_LIGHTS => {
+                let _ = KillTimer(hwnd, TIMER_LIGHTS);
+                apply_lights();
+            }
             TIMER_KEYS => {
                 let _ = KillTimer(hwnd, TIMER_KEYS);
                 sys::send_keys(&KEYS.with(|k| std::mem::take(&mut *k.borrow_mut())));
@@ -583,6 +613,19 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         },
         WM_UPDATE => update_result(*Box::from_raw(lp.0 as *mut update::Outcome)),
+        // colore di Windows cambiato, oppure ripresa dalla sospensione
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
+            let follows = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| {
+                let c = lights::Config::load(&a.settings);
+                lights::Config::managed(&a.settings) && c.on && c.accent
+            })));
+            if follows == Some(true) {
+                SetTimer(hwnd, TIMER_LIGHTS, 1000, None);
+            }
+        }
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+            SetTimer(hwnd, TIMER_LIGHTS, 3000, None);
+        }
         WM_DISPLAYCHANGE => {
             if let Some(h) = drawer_hwnd() {
                 let (x, y, w, height) = placement();
@@ -614,7 +657,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
             if let Ok(e) = std::env::current_exe() {
-                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report());
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report());
             }
             return;
         }
@@ -670,6 +713,7 @@ fn main() {
         add_tray(main);
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         SetTimer(main, TIMER_PAD, 100, None);
+        SetTimer(main, TIMER_LIGHTS, 3000, None);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
         if !has("--hidden") {
             show();

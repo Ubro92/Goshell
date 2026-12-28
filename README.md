@@ -18,14 +18,15 @@ Un solo eseguibile portable.
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
-## Cosa fa la versione 0.2
+## Cosa fa la versione 0.3
 
 - **Rapide** (personalizzabile): CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
 - **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; in Personalizzato TDP (SPL, SPPT, FPPT) entro i limiti dichiarati dal firmware; temperatura CPU e giri ventola.
+- **Luci**: LED dei controller (acceso/spento, effetto, colore di Windows o fisso, luminosità, velocità), riapplicati all'avvio e dopo la sospensione. Ancora da verificare su hardware reale. Legion Space, se attivo, può sovrascriverli.
 - **Schermo**: risoluzione e frequenza, con ripristino automatico dopo 15 secondi senza conferma.
 - **Sistema**: avvio con Windows, disattivazione Game Bar, lettura di `DeviceForm`, diagnostica, aggiornamento.
 
-Non ancora presenti: curve ventole, limite di carica, mappatura dei controlli, luci RGB, OptiScaler, libreria giochi.
+Non ancora presenti: curve ventole, limite di carica, mappatura dei controlli e combo con i tasti Legion, OptiScaler, libreria giochi.
 Il menu non blocca i comandi del controller verso il gioco.
 
 ## Amministratore
@@ -51,3 +52,8 @@ cargo build --release
 ```
 
 `docs/banco-prova.html` è il prototipo interattivo dell'interfaccia (con dati di esempio).
+
+## Riferimenti
+
+I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, da
+[Handheld Daemon](https://github.com/hhd-dev/hhd) e da [LegionGoRemapper](https://github.com/aarron-lee/LegionGoRemapper).

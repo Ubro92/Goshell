@@ -33,6 +33,12 @@ pub enum Id {
     Admin,
     Diag,
     Quick(usize),
+    LightOn,
+    LightFx,
+    LightAccent,
+    LightColor,
+    LightBri,
+    LightSpeed,
 }
 
 pub enum Kind {
@@ -46,6 +52,7 @@ pub enum Kind {
     Stats(Vec<(String, &'static str)>),
     Tiles(Vec<(Id, Icon, &'static str)>),
     Battery(Option<(u32, bool)>),
+    Swatches { colors: &'static [(u8, u8, u8)], sel: usize },
 }
 
 pub struct Item {
@@ -77,7 +84,7 @@ impl Item {
     fn height(&self) -> f32 {
         match self.kind {
             Kind::Header => 32.0,
-            Kind::Slider { .. } | Kind::Seg { .. } => 76.0,
+            Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } => 76.0,
             Kind::Stats(_) => 58.0,
             Kind::Tiles(_) => 68.0,
             Kind::Battery(_) => 118.0,
@@ -117,8 +124,8 @@ pub struct Layout {
     pub max_scroll: f32,
 }
 
-pub const TABS: [(Icon, &str); 4] =
-    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::SETTINGS, "Sistema")];
+pub const TABS: [(Icon, &str); 5] =
+    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::LIGHT, "Luci"), (ic::SETTINGS, "Sistema")];
 
 pub struct Theme {
     bg: Color,
@@ -250,7 +257,7 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
             }
             _ => {
                 cv.fill(r, 6.0, t.card);
-                let tall = matches!(it.kind, Kind::Slider { .. } | Kind::Seg { .. });
+                let tall = matches!(it.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. });
                 let line = if tall { Rect::new(x, r.y + 4.0, w, 36.0) } else { r };
                 let mut tx = x + 12.0;
                 if let Some(i) = it.icon {
@@ -299,6 +306,19 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                                 cv.fill(c, 4.0, t.ac);
                             }
                             cv.text(o, c, 12.5, on, Align::Center, if on { t.on } else { t.tx });
+                            hit(&mut out, c, first, Part::Seg(i));
+                        }
+                    }
+                    Kind::Swatches { colors, sel } => {
+                        let ow = (w - 20.0) / colors.len() as f32;
+                        for (i, &(r_, g_, b_)) in colors.iter().enumerate() {
+                            let c = Rect::new(x + 10.0 + i as f32 * ow, r.y + 40.0, ow, 28.0);
+                            let dot = Rect::new(c.x + ow / 2.0 - 11.0, c.y + 3.0, 22.0, 22.0);
+                            cv.fill(dot, 11.0, Color::rgb(r_, g_, b_));
+                            cv.stroke(dot, 11.0, t.stroke, 1.0);
+                            if *sel == i {
+                                cv.stroke(Rect::new(dot.x - 3.0, dot.y - 3.0, 28.0, 28.0), 14.0, t.tx, 2.0);
+                            }
                             hit(&mut out, c, first, Part::Seg(i));
                         }
                     }

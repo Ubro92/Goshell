@@ -1,6 +1,7 @@
 //! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
 use crate::lenovo::{self, Lenovo};
+use crate::lights::{self, Lights};
 use crate::settings::Settings;
 use crate::sys;
 use crate::ui::{self, Id, Item, Kind, Layout, Part};
@@ -16,6 +17,8 @@ pub enum Effect {
     CheckUpdate,
     /// Riavvia il programma come amministratore.
     Elevate,
+    /// Invia le luci fra poco (il trascinamento genera molti eventi).
+    Lights,
     Quit,
 }
 
@@ -80,6 +83,9 @@ pub struct App {
     pub follow_focus: bool,
     /// Presente solo a tendina aperta, da amministratore, su modello supportato.
     pub lenovo: Option<Lenovo>,
+    /// Aperto alla prima visita della scheda Luci, chiuso con la tendina.
+    pub lights: Option<Lights>,
+    pub light: lights::Config,
 }
 
 impl App {
@@ -98,6 +104,8 @@ impl App {
             message: None,
             follow_focus: false,
             lenovo: None,
+            lights: None,
+            light: Default::default(),
         }
     }
 
@@ -247,6 +255,7 @@ impl App {
                     }
                 }
                 1 => self.performance(&mut v),
+                3 => self.lighting(&mut v),
                 2 => {
                     self.quick_item("bri", &mut v);
                     self.quick_item("res", &mut v);
@@ -272,6 +281,58 @@ impl App {
             },
         }
         v
+    }
+
+    fn lighting(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
+        let Some(l) = &self.lights else {
+            v.push(Item::info("Controller non trovati", "Servono i controller Legion Go collegati"));
+            return;
+        };
+        let c = self.light;
+        v.push(Item::new(Id::LightOn, Kind::Toggle(c.on), "Luci dei controller").icon(ic::LIGHT));
+        if !c.on {
+            return;
+        }
+        v.push(Item::new(Id::LightFx, Kind::Seg { options: lights::EFFECTS.to_vec(), sel: Some(c.effect) }, "Effetto").icon(ic::SYNC));
+        // Cromia e Arcobaleno scorrono i colori da soli
+        if c.effect < 2 {
+            v.push(Item::new(Id::LightAccent, Kind::Toggle(c.accent), "Segui il colore di Windows").icon(ic::DESKTOP));
+            if !c.accent {
+                v.push(Item::new(Id::LightColor, Kind::Swatches { colors: &lights::PALETTE, sel: c.color }, "Colore").icon(ic::EDIT));
+            }
+        }
+        v.push(Item::new(Id::LightBri, Kind::Slider { v: c.brightness, min: 0, max: 100, step: 5, unit: "%" }, "Luminosità").icon(ic::SUN));
+        if c.effect > 0 {
+            v.push(Item::new(Id::LightSpeed, Kind::Slider { v: c.speed, min: 0, max: 100, step: 5, unit: "%" }, "Velocità").icon(ic::SPEED));
+        }
+        v.push(Item::info(
+            if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
+            if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
+        ));
+    }
+
+    fn open_lights(&mut self) {
+        if self.lights.is_some() {
+            return;
+        }
+        self.lights = Lights::open();
+        self.light = lights::Config::load(&self.settings);
+        // finché non si tocca nulla, si mostra quello che c'è sul controller
+        if !lights::Config::managed(&self.settings) {
+            if let Some(c) = self.lights.as_ref().and_then(Lights::current) {
+                self.light = c;
+            }
+        }
+    }
+
+    fn set_light(&mut self, f: impl FnOnce(&mut lights::Config)) {
+        let old = self.light;
+        f(&mut self.light);
+        if self.light != old {
+            self.light.save(&mut self.settings);
+            self.effects.push(Effect::Lights);
+        }
     }
 
     fn performance(&self, v: &mut Vec<Item>) {
@@ -330,6 +391,9 @@ impl App {
         self.sub = Sub::None;
         self.focus = 0;
         self.scroll = 0.0;
+        if ui::TABS[self.tab].1 == "Luci" {
+            self.open_lights();
+        }
         self.refresh();
     }
 
@@ -398,6 +462,8 @@ impl App {
             }
             Id::Brightness => sys::set_brightness(v),
             Id::Volume => sys::set_volume(v),
+            Id::LightBri => self.set_light(|c| c.brightness = v),
+            Id::LightSpeed => self.set_light(|c| c.speed = v),
             _ => {}
         }
     }
@@ -436,9 +502,11 @@ impl App {
                 self.settings.set("combo", v as u8);
             }
             Id::GameBar => self.toggle_gamebar(),
+            Id::LightOn => self.set_light(|c| c.on = !c.on),
+            Id::LightAccent => self.set_light(|c| c.accent = !c.accent),
             Id::Admin => self.toggle_admin(),
             Id::Diag => {
-                let ok = std::env::current_exe().is_ok_and(|e| std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report()).is_ok());
+                let ok = std::env::current_exe().is_ok_and(|e| std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report()).is_ok());
                 self.say(if ok { "Salvata in goshell-diag.txt" } else { "Impossibile salvare la diagnostica" });
             }
             Id::Update => {
@@ -454,6 +522,7 @@ impl App {
                 self.save_quick(&q);
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
+            Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed => {}
         }
     }
 
@@ -469,6 +538,10 @@ impl App {
             Kind::Seg { options, sel } => {
                 let n = options.len() as i32;
                 let i = sel.map_or(0, |s| (s as i32 + dir).clamp(0, n - 1)) as usize;
+                self.pick_segment(id, i);
+            }
+            Kind::Swatches { colors, sel } => {
+                let i = (*sel as i32 + dir).clamp(0, colors.len() as i32 - 1) as usize;
                 self.pick_segment(id, i);
             }
             _ => {
@@ -488,6 +561,8 @@ impl App {
 
     fn pick_segment(&mut self, id: Id, i: usize) {
         match id {
+            Id::LightFx => self.set_light(|c| c.effect = i),
+            Id::LightColor => self.set_light(|c| c.color = i),
             Id::PowerMode if !sys::set_power_mode(i) => self.say("Windows non ha accettato la modalità"),
             Id::LenovoMode if !self.lenovo.as_ref().is_some_and(|l| l.set_mode(i)) => self.say("Il firmware non ha accettato la modalità"),
             _ => {}
@@ -521,6 +596,10 @@ impl App {
             }
             Kind::Seg { options, sel } => {
                 let (id, i) = (item.id, sel.map_or(0, |s| (s + 1) % options.len()));
+                self.pick_segment(id, i);
+            }
+            Kind::Swatches { colors, sel } => {
+                let (id, i) = (item.id, (sel + 1) % colors.len());
                 self.pick_segment(id, i);
             }
             _ => self.activate(item.id),
@@ -583,7 +662,7 @@ impl App {
                 }
             }
             Part::Body => {
-                if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. }) {
+                if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. }) {
                     self.ok();
                 }
             }

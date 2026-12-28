@@ -147,6 +147,14 @@ pub fn accent(light: bool) -> (u8, u8, u8) {
     }
 }
 
+/// Il colore principale scelto in Windows, senza le varianti chiara o scura (per i LED).
+pub fn accent_base() -> (u8, u8, u8) {
+    match reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette") {
+        Some(p) if p.len() >= 15 => (p[12], p[13], p[14]),
+        _ => (0, 120, 212),
+    }
+}
+
 // ---------- risorse ----------
 #[derive(Default)]
 pub struct Cpu {
