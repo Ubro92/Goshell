@@ -13,7 +13,13 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
+      - run: cargo test --release --locked
       - run: cargo build --release --locked
+      - name: Diagnostica
+        shell: pwsh
+        run: |
+          Start-Process target/release/goshell.exe -ArgumentList "--diag" -Wait
+          Get-Content target/release/goshell-diag.txt
       - name: Prova di avvio e memoria
         shell: pwsh
         run: |

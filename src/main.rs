@@ -4,18 +4,21 @@
 mod app;
 mod draw;
 mod icons;
+mod lenovo;
 mod pad;
 mod settings;
 mod svg;
 mod sys;
+mod task;
 mod ui;
 mod update;
+mod wmi;
 
 use app::{App, Effect, Nav};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -97,6 +100,7 @@ fn run(e: Effect) {
             }
         }
         Effect::CheckUpdate => check_update(),
+        Effect::Elevate => elevate(),
         Effect::Quit => unsafe {
             hide();
             let _ = DestroyWindow(MAIN.get());
@@ -163,6 +167,45 @@ fn restart(tag: &str) {
     }
 }
 
+/// Parametri che permettono alla nuova istanza di aspettare l'uscita di questa.
+const HANDOVER: &str = "--updated";
+
+fn acquire_mutex() -> bool {
+    unsafe {
+        let Ok(m) = CreateMutexW(None, true, w!("Local\\Goshell")) else { return false };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(m);
+            return false;
+        }
+        MUTEX.set(m);
+        true
+    }
+}
+
+/// Avvia una copia elevata di questo programma (compare la richiesta di Windows).
+fn run_as_admin(args: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    unsafe {
+        let r = ShellExecuteW(HWND::default(), w!("runas"), &HSTRING::from(exe.as_os_str()), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL);
+        r.0 as usize > 32
+    }
+}
+
+fn elevate() {
+    hide();
+    unsafe {
+        let _ = CloseHandle(MUTEX.replace(HANDLE::default()));
+    }
+    if run_as_admin(&format!("{HANDOVER} --show")) {
+        run(Effect::Quit);
+    } else {
+        acquire_mutex();
+        with_app(|a| a.settings.set("admin", 0));
+        show();
+        with_app(|a| a.say("Permesso negato: TDP non attivato"));
+    }
+}
+
 // ---------- icona nell'area di notifica ----------
 fn make_icon() -> HICON {
     const S: i32 = 32;
@@ -216,7 +259,8 @@ fn balloon(text: &str) {
 fn tray_menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let auto = if sys::autostart() { MF_CHECKED } else { MF_UNCHECKED };
+        let auto = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| sys::autostart(&a.settings))));
+        let auto = if auto == Some(true) { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Apri"));
         let _ = AppendMenuW(m, MF_STRING | auto, 2, w!("Avvia con Windows"));
         let _ = AppendMenuW(m, MF_STRING, 3, w!("Cerca aggiornamenti"));
@@ -230,8 +274,9 @@ fn tray_menu(hwnd: HWND) {
         match cmd.0 {
             1 => show(),
             2 => {
-                sys::set_autostart(!sys::autostart());
                 with_app(|a| {
+                    let on = !sys::autostart(&a.settings);
+                    sys::set_autostart(&mut a.settings, on);
                     if a.open {
                         a.refresh()
                     }
@@ -289,6 +334,7 @@ fn show() {
             a.open = true;
             a.message = None;
             a.cpu.sample();
+            a.lenovo = lenovo::Lenovo::open();
             a.set_tab(0);
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -308,6 +354,7 @@ fn hide() {
         a.cancel_keep();
         a.open = false;
         a.items = vec![];
+        a.lenovo = None;
         a.layout = Default::default();
         a.effects.clear();
     });
@@ -564,16 +611,20 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if has("--diag") {
+            if let Ok(e) = std::env::current_exe() {
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report());
+            }
+            return;
+        }
         // una sola istanza; dopo un aggiornamento si attende che la vecchia esca
         let mut first = false;
-        for _ in 0..if has("--updated") { 30 } else { 1 } {
-            let Ok(m) = CreateMutexW(None, true, w!("Local\\Goshell")) else { return };
-            if GetLastError() != ERROR_ALREADY_EXISTS {
-                MUTEX.set(m);
+        for _ in 0..if has(HANDOVER) { 30 } else { 1 } {
+            if acquire_mutex() {
                 first = true;
                 break;
             }
-            let _ = CloseHandle(m);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         if !first {
@@ -585,10 +636,18 @@ fn main() {
             }
             return;
         }
+        let mut settings = settings::Settings::load();
+        // con il controllo TDP attivo si riparte da amministratore; se negato, si continua senza
+        if settings.flag("admin", false) && !sys::elevated() && !has(HANDOVER) {
+            let _ = CloseHandle(MUTEX.replace(HANDLE::default()));
+            if run_as_admin(if has("--hidden") { "--updated --hidden" } else { "--updated --show" }) {
+                return;
+            }
+            acquire_mutex();
+        }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         update::cleanup();
-        sys::refresh_autostart();
+        sys::refresh_autostart(&mut settings);
 
         let instance = GetModuleHandleW(None).unwrap_or_default();
         for (name, proc) in [(w!("GoshellMain"), main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (w!("GoshellDrawer"), drawer_proc)] {
@@ -601,9 +660,13 @@ fn main() {
             };
             RegisterClassW(&class);
         }
-        APP.with(|a| *a.borrow_mut() = Some(App::new(settings::Settings::load())));
+        APP.with(|a| *a.borrow_mut() = Some(App::new(settings)));
         let Ok(main) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("GoshellMain"), w!("Goshell"), WS_POPUP, 0, 0, 0, 0, None, None, instance, None) else { return };
         MAIN.set(main);
+        // da amministratore, Windows scarterebbe i messaggi di processi normali
+        for m in [WM_TRAY, WM_SHOWDRAWER, RegisterWindowMessageW(w!("TaskbarCreated"))] {
+            let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
+        }
         add_tray(main);
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         SetTimer(main, TIMER_PAD, 100, None);

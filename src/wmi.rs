@@ -1,0 +1,107 @@
+//! Il minimo di WMI che serve: query e chiamata di metodi con parametri uint32.
+use windows::core::{Result, BSTR, HSTRING, PCWSTR, VARIANT};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Wmi::*;
+
+pub struct Wmi {
+    svc: IWbemServices,
+}
+
+impl Wmi {
+    pub fn connect(namespace: &str) -> Result<Self> {
+        unsafe {
+            let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
+            let svc = locator.ConnectServer(&BSTR::from(namespace), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None)?;
+            // 10 = autenticazione Windows, 0 = nessuna autorizzazione aggiuntiva
+            CoSetProxyBlanket(&svc, 10, 0, PCWSTR::null(), RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, None, EOAC_NONE)?;
+            Ok(Wmi { svc })
+        }
+    }
+
+    /// Primo risultato di una query WQL.
+    pub fn first(&self, query: &str) -> Option<IWbemClassObject> {
+        unsafe {
+            let e = self
+                .svc
+                .ExecQuery(&BSTR::from("WQL"), &BSTR::from(query), WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, None)
+                .ok()?;
+            let mut row = [None];
+            let mut n = 0;
+            e.Next(5000, &mut row, &mut n).ok().ok()?;
+            row[0].take()
+        }
+    }
+
+    /// Percorso dell'istanza attiva di una classe.
+    pub fn instance(&self, class: &str) -> Option<String> {
+        let o = self.first(&format!("SELECT * FROM {class}"))?;
+        let v = property(&o, "__PATH")?;
+        BSTR::try_from(&v).ok().map(|s| s.to_string())
+    }
+
+    pub fn call(&self, class: &str, path: &str, method: &str, inputs: &[(&str, u32)], output: Option<&str>) -> Result<Option<u32>> {
+        unsafe {
+            let mut definition = None;
+            self.svc.GetObject(&BSTR::from(class), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut definition), None)?;
+            let definition = definition.ok_or_else(windows::core::Error::empty)?;
+            let mut signature = None;
+            let mut out_signature = None;
+            definition.GetMethod(&HSTRING::from(method), 0, &mut signature, &mut out_signature)?;
+            let params = match signature {
+                Some(s) if !inputs.is_empty() => {
+                    let p = s.SpawnInstance(0)?;
+                    for (name, value) in inputs {
+                        p.Put(&HSTRING::from(*name), 0, &VARIANT::from(*value as i32), 0)?;
+                    }
+                    Some(p)
+                }
+                _ => None,
+            };
+            let mut result = None;
+            self.svc.ExecMethod(&BSTR::from(path), &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, params.as_ref(), Some(&mut result), None)?;
+            Ok(output.and_then(|name| result.as_ref().and_then(|r| number(r, name))))
+        }
+    }
+}
+
+fn property(o: &IWbemClassObject, name: &str) -> Option<VARIANT> {
+    let mut v = VARIANT::default();
+    unsafe { o.Get(&HSTRING::from(name), 0, &mut v, None, None) }.ok()?;
+    Some(v)
+}
+
+/// Proprietà uint32 (WMI la trasporta come intero con segno).
+pub fn number(o: &IWbemClassObject, name: &str) -> Option<u32> {
+    i32::try_from(&property(o, name)?).ok().map(|v| v as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifica il passaggio dei parametri su una classe presente in ogni Windows.
+    #[test]
+    fn method_call_reads_a_registry_value() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let wmi = Wmi::connect("ROOT\\DEFAULT").unwrap();
+        // StdRegProv.GetDWORDValue(HKLM, ...): CurrentMajorVersionNumber = 10
+        let path = BSTR::from("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+        unsafe {
+            let mut class = None;
+            wmi.svc.GetObject(&BSTR::from("StdRegProv"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut class), None).unwrap();
+            let (mut sig, mut out) = (None, None);
+            class.unwrap().GetMethod(&HSTRING::from("GetDWORDValue"), 0, &mut sig, &mut out).unwrap();
+            let p = sig.unwrap().SpawnInstance(0).unwrap();
+            p.Put(&HSTRING::from("hDefKey"), 0, &VARIANT::from(0x8000_0002u32 as i32), 0).unwrap();
+            p.Put(&HSTRING::from("sSubKeyName"), 0, &VARIANT::from(path), 0).unwrap();
+            p.Put(&HSTRING::from("sValueName"), 0, &VARIANT::from(BSTR::from("CurrentMajorVersionNumber")), 0).unwrap();
+            let mut result = None;
+            wmi.svc.ExecMethod(&BSTR::from("StdRegProv"), &BSTR::from("GetDWORDValue"), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&p), Some(&mut result), None).unwrap();
+            assert_eq!(number(&result.unwrap(), "uValue"), Some(10));
+        }
+        // stessa strada usata per Lenovo: un metodo senza parametri d'ingresso
+        assert_eq!(wmi.call("StdRegProv", "StdRegProv", "CheckAccess", &[("hDefKey", 0x8000_0002)], Some("ReturnValue")).map(|r| r.is_some()).ok(), Some(true));
+    }
+}

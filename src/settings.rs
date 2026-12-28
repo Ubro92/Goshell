@@ -24,6 +24,13 @@ impl Settings {
     }
     pub fn set(&mut self, k: &str, v: impl ToString) {
         self.map.insert(k.into(), v.to_string());
+        self.save();
+    }
+    pub fn remove(&mut self, k: &str) {
+        self.map.remove(k);
+        self.save();
+    }
+    fn save(&self) {
         if let Some(p) = path() {
             let text: String = self.map.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
             let _ = std::fs::write(p, text);

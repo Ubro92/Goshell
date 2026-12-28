@@ -1,5 +1,6 @@
 //! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
+use crate::lenovo::{self, Lenovo};
 use crate::settings::Settings;
 use crate::sys;
 use crate::ui::{self, Id, Item, Kind, Layout, Part};
@@ -13,6 +14,8 @@ pub enum Effect {
     /// Chiude la tendina e poi invia la scorciatoia.
     KeysAfterClose(Vec<VIRTUAL_KEY>),
     CheckUpdate,
+    /// Riavvia il programma come amministratore.
+    Elevate,
     Quit,
 }
 
@@ -52,6 +55,16 @@ const QUICK: [(&str, &str, bool); 10] = [
     ("batt", "Disegno e batteria", true),
 ];
 
+fn windows_mode() -> Item {
+    Item::new(Id::PowerMode, Kind::Seg { options: sys::POWER_MODES.iter().map(|m| m.0).collect(), sel: sys::power_mode() }, "Modalità energetica Windows").icon(crate::icons::LEAF)
+}
+
+/// Larghezza x altezza come la vede chi tiene lo schermo in orizzontale
+/// (il pannello della Legion Go è verticale).
+fn size_label(w: u32, h: u32) -> String {
+    format!("{} × {}", w.max(h), w.min(h))
+}
+
 pub struct App {
     pub settings: Settings,
     pub effects: Vec<Effect>,
@@ -65,6 +78,8 @@ pub struct App {
     pub cpu: sys::Cpu,
     pub message: Option<(String, Instant)>,
     pub follow_focus: bool,
+    /// Presente solo a tendina aperta, da amministratore, su modello supportato.
+    pub lenovo: Option<Lenovo>,
 }
 
 impl App {
@@ -82,6 +97,7 @@ impl App {
             cpu: Default::default(),
             message: None,
             follow_focus: false,
+            lenovo: None,
         }
     }
 
@@ -137,17 +153,18 @@ impl App {
                 }
                 out.push(Item::new(Id::None, Kind::Stats(s), ""));
             }
-            "mode" => out.push(
-                Item::new(Id::PowerMode, Kind::Seg { options: sys::POWER_MODES.iter().map(|m| m.0).collect(), sel: sys::power_mode() }, "Modalità energetica").icon(ic::LEAF),
-            ),
+            "mode" => out.push(match &self.lenovo {
+                Some(l) => Item::new(Id::LenovoMode, Kind::Seg { options: lenovo::MODES.iter().map(|m| m.0).collect(), sel: l.mode() }, "Modalità").icon(ic::SPEED),
+                None => windows_mode(),
+            }),
             "bri" => {
                 if let Some(v) = sys::brightness() {
-                    out.push(Item::new(Id::Brightness, Kind::Slider { v, step: 5 }, "Luminosità").icon(ic::SUN));
+                    out.push(Item::new(Id::Brightness, Kind::Slider { v, min: 0, max: 100, step: 5, unit: "%" }, "Luminosità").icon(ic::SUN));
                 }
             }
             "vol" => {
                 if let Some(v) = sys::volume() {
-                    out.push(Item::new(Id::Volume, Kind::Slider { v, step: 5 }, "Volume").icon(ic::SPEAKER));
+                    out.push(Item::new(Id::Volume, Kind::Slider { v, min: 0, max: 100, step: 5, unit: "%" }, "Volume").icon(ic::SPEAKER));
                 }
             }
             "mute" => {
@@ -173,7 +190,7 @@ impl App {
             "res" | "hz" => {
                 if let Some(m) = sys::current_mode() {
                     out.push(if key == "res" {
-                        Item::new(Id::Res, Kind::Button(format!("{}×{} ›", m.dmPelsWidth, m.dmPelsHeight)), "Risoluzione").icon(ic::DESKTOP)
+                        Item::new(Id::Res, Kind::Button(format!("{} ›", size_label(m.dmPelsWidth, m.dmPelsHeight))), "Risoluzione").icon(ic::DESKTOP)
                     } else {
                         Item::new(Id::Hz, Kind::Button(format!("{} Hz ›", m.dmDisplayFrequency)), "Frequenza").icon(ic::SYNC)
                     });
@@ -203,7 +220,7 @@ impl App {
                     list.dedup();
                     for (w, h) in list {
                         let mark = if (w, h) == (cur.0, cur.1) { "✓" } else { "" };
-                        v.push(Item::new(Id::PickRes(w, h), Kind::Button(mark.into()), format!("{w} × {h}")));
+                        v.push(Item::new(Id::PickRes(w, h), Kind::Button(mark.into()), size_label(w, h)));
                     }
                 } else {
                     let mut list: Vec<u32> = modes.iter().filter(|m| (m.dmPelsWidth, m.dmPelsHeight) == (cur.0, cur.1)).map(|m| m.dmDisplayFrequency).collect();
@@ -217,7 +234,7 @@ impl App {
             }
             Sub::Keep { new, until, .. } => {
                 let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
-                v.push(Item::info("Mantenere le modifiche?", format!("{} × {} a {} Hz · ripristino fra {left} s", new.0, new.1, new.2)));
+                v.push(Item::info("Mantenere le modifiche?", format!("{} a {} Hz · ripristino fra {left} s", size_label(new.0, new.1), new.2)));
                 v.push(Item::new(Id::Keep, Kind::Button(String::new()), "Mantieni"));
                 v.push(Item::new(Id::Revert, Kind::Button(String::new()), "Ripristina"));
             }
@@ -229,11 +246,7 @@ impl App {
                         }
                     }
                 }
-                1 => {
-                    self.quick_item("stats", &mut v);
-                    self.quick_item("mode", &mut v);
-                    v.push(Item::info("TDP e ventole: non ancora disponibili", "Serve prima verificare modello e BIOS"));
-                }
+                1 => self.performance(&mut v),
                 2 => {
                     self.quick_item("bri", &mut v);
                     self.quick_item("res", &mut v);
@@ -242,7 +255,7 @@ impl App {
                 }
                 _ => {
                     v.push(Item::header("Goshell"));
-                    v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart()), "Avvia con Windows").icon(ic::POWER));
+                    v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart(&self.settings)), "Avvia con Windows").icon(ic::POWER));
                     v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Scorciatoia da tastiera: Ctrl+Alt+G").icon(ic::GAMES));
                     v.push(Item::new(Id::Update, Kind::Button(format!("v{} ›", crate::update::CURRENT)), "Cerca aggiornamenti").icon(ic::SYNC));
                     v.push(Item::header("Windows"));
@@ -253,11 +266,47 @@ impl App {
                         None => "Non impostato".to_string(),
                     };
                     v.push(Item::info("Tipo di dispositivo (DeviceForm)", form));
+                    v.push(Item::new(Id::Diag, Kind::Button("›".into()), "Salva diagnostica").desc("goshell-diag.txt, accanto al programma").icon(ic::EDIT));
                     v.push(Item::new(Id::Quit, Kind::Button(String::new()), "Esci da Goshell").icon(ic::POWER));
                 }
             },
         }
         v
+    }
+
+    fn performance(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
+        let admin = self.settings.flag("admin", false);
+        let Some(l) = &self.lenovo else {
+            self.quick_item("stats", v);
+            if !lenovo::supported_model() {
+                v.push(Item::info("TDP non disponibile", format!("Provato solo per il modello {}", lenovo::MODEL)));
+            } else if sys::elevated() {
+                v.push(Item::info("Interfaccia Lenovo non raggiungibile", "Salva la diagnostica dalla scheda Sistema"));
+            } else {
+                v.push(Item::new(Id::Admin, Kind::Toggle(false), "Controllo TDP").desc("Riavvia Goshell come amministratore").icon(ic::SPEED));
+            }
+            v.push(windows_mode());
+            return;
+        };
+        let mut s = vec![(format!("{}%", self.cpu.percent), "CPU")];
+        if let Some(t) = l.cpu_temp() {
+            s.push((format!("{t} °C"), "Temp."));
+        }
+        if let Some(r) = l.fan_rpm() {
+            s.push((r.to_string(), "Ventola rpm"));
+        }
+        v.push(Item::new(Id::None, Kind::Stats(s), ""));
+        self.quick_item("mode", v);
+        if l.mode() == Some(lenovo::CUSTOM) {
+            for (i, (name, _)) in lenovo::LIMITS.iter().enumerate() {
+                if let (Some(r), Some(cur)) = (l.ranges[i], l.limit(i)) {
+                    v.push(Item::new(Id::Limit(i), Kind::Slider { v: cur, min: r.min, max: r.max, step: r.step, unit: " W" }, *name));
+                }
+            }
+        }
+        v.push(windows_mode());
+        v.push(Item::new(Id::Admin, Kind::Toggle(admin), "Controllo TDP").desc("Permessi di amministratore").icon(ic::SPEED));
     }
 
     pub fn refresh(&mut self) {
@@ -340,6 +389,13 @@ impl App {
 
     fn set_slider(&mut self, id: Id, v: u32) {
         match id {
+            Id::Limit(i) => {
+                // si scrive solo se il valore cambia: il trascinamento genera molti eventi
+                let ok = self.lenovo.as_ref().is_none_or(|l| l.limit(i) == Some(v) || l.set_limit(i, v));
+                if !ok {
+                    self.say("Il firmware non ha accettato il limite");
+                }
+            }
             Id::Brightness => sys::set_brightness(v),
             Id::Volume => sys::set_volume(v),
             _ => {}
@@ -370,7 +426,8 @@ impl App {
                 self.effects.push(Effect::Hide);
             }
             Id::Autostart => {
-                if !sys::set_autostart(!sys::autostart()) {
+                let on = !sys::autostart(&self.settings);
+                if !sys::set_autostart(&mut self.settings, on) {
                     self.say("Impossibile modificare l'avvio automatico");
                 }
             }
@@ -379,6 +436,11 @@ impl App {
                 self.settings.set("combo", v as u8);
             }
             Id::GameBar => self.toggle_gamebar(),
+            Id::Admin => self.toggle_admin(),
+            Id::Diag => {
+                let ok = std::env::current_exe().is_ok_and(|e| std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report()).is_ok());
+                self.say(if ok { "Salvata in goshell-diag.txt" } else { "Impossibile salvare la diagnostica" });
+            }
             Id::Update => {
                 self.say("Controllo in corso…");
                 self.effects.push(Effect::CheckUpdate);
@@ -391,7 +453,7 @@ impl App {
                 }
                 self.save_quick(&q);
             }
-            Id::PowerMode | Id::Brightness | Id::Volume | Id::None => {}
+            Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
         }
     }
 
@@ -400,8 +462,8 @@ impl App {
         let Some(item) = self.items.get(row) else { return };
         let id = item.id;
         match &item.kind {
-            Kind::Slider { v, step } => {
-                let v = (*v as i32 + dir * *step as i32).clamp(0, 100) as u32;
+            Kind::Slider { v, min, max, step, .. } => {
+                let v = (*v as i32 + dir * *step as i32).clamp(*min as i32, *max as i32) as u32;
                 self.set_slider(id, v);
             }
             Kind::Seg { options, sel } => {
@@ -425,8 +487,26 @@ impl App {
     }
 
     fn pick_segment(&mut self, id: Id, i: usize) {
-        if id == Id::PowerMode && !sys::set_power_mode(i) {
-            self.say("Windows non ha accettato la modalità");
+        match id {
+            Id::PowerMode if !sys::set_power_mode(i) => self.say("Windows non ha accettato la modalità"),
+            Id::LenovoMode if !self.lenovo.as_ref().is_some_and(|l| l.set_mode(i)) => self.say("Il firmware non ha accettato la modalità"),
+            _ => {}
+        }
+    }
+
+    fn toggle_admin(&mut self) {
+        if !self.settings.flag("admin", false) || !sys::elevated() {
+            self.settings.set("admin", 1);
+            self.effects.push(Effect::Elevate);
+            return;
+        }
+        // si disattiva: l'avvio automatico torna alla chiave Run
+        let auto = sys::autostart(&self.settings);
+        self.settings.set("admin", 0);
+        if auto && !sys::set_autostart(&mut self.settings, true) {
+            self.say("Impossibile aggiornare l'avvio automatico");
+        } else {
+            self.say("Dal prossimo avvio senza amministratore");
         }
     }
 
@@ -494,7 +574,14 @@ impl App {
         let id = item.id;
         match part {
             Part::Seg(i) => self.pick_segment(id, i),
-            Part::Slider => self.set_slider(id, (frac.clamp(0.0, 1.0) * 100.0).round() as u32),
+            Part::Slider => {
+                if let Kind::Slider { min, max, step, .. } = item.kind {
+                    let raw = frac.clamp(0.0, 1.0) * (max - min) as f32;
+                    // cursori in percentuale continui, watt a scatti
+                    let s = if max == 100 { 1 } else { step };
+                    self.set_slider(id, min + (raw / s as f32).round() as u32 * s);
+                }
+            }
             Part::Body => {
                 if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. }) {
                     self.ok();

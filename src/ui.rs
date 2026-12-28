@@ -28,13 +28,17 @@ pub enum Id {
     PickHz(u32),
     Keep,
     Revert,
+    LenovoMode,
+    Limit(usize),
+    Admin,
+    Diag,
     Quick(usize),
 }
 
 pub enum Kind {
     Header,
     Toggle(bool),
-    Slider { v: u32, step: u32 },
+    Slider { v: u32, min: u32, max: u32, step: u32, unit: &'static str },
     Seg { options: Vec<&'static str>, sel: Option<usize> },
     /// Riga premibile con un valore a destra.
     Button(String),
@@ -274,10 +278,10 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                         }
                     }
                     Kind::Button(value) => cv.text(value, right, 13.0, false, Align::Right, t.mut_),
-                    Kind::Slider { v: val, .. } => {
-                        cv.text(&format!("{val}%"), right, 13.0, false, Align::Right, t.ac);
+                    Kind::Slider { v: val, min, max, unit, .. } => {
+                        cv.text(&format!("{val}{unit}"), right, 13.0, false, Align::Right, t.ac);
                         let tr = Rect::new(x + 14.0, r.y + 52.0, w - 28.0, 4.0);
-                        let kx = tr.x + tr.w * *val as f32 / 100.0;
+                        let kx = tr.x + tr.w * (val.saturating_sub(*min)) as f32 / (max - min).max(1) as f32;
                         cv.fill(tr, 2.0, t.stroke);
                         cv.fill(Rect::new(tr.x, tr.y, kx - tr.x, 4.0), 2.0, t.ac);
                         cv.fill(Rect::new(kx - 10.0, tr.y - 8.0, 20.0, 20.0), 10.0, t.ctl);

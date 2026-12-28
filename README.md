@@ -18,19 +18,26 @@ Un solo eseguibile portable.
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
-## Cosa fa la versione 0.1
+## Cosa fa la versione 0.2
 
 - **Rapide** (personalizzabile): CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
+- **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; in Personalizzato TDP (SPL, SPPT, FPPT) entro i limiti dichiarati dal firmware; temperatura CPU e giri ventola.
 - **Schermo**: risoluzione e frequenza, con ripristino automatico dopo 15 secondi senza conferma.
-- **Sistema**: avvio con Windows, disattivazione Game Bar, lettura di `DeviceForm`, aggiornamento.
+- **Sistema**: avvio con Windows, disattivazione Game Bar, lettura di `DeviceForm`, diagnostica, aggiornamento.
 
-Non ancora presenti: TDP e ventole, mappatura dei controlli, luci RGB, OptiScaler, libreria giochi.
+Non ancora presenti: curve ventole, limite di carica, mappatura dei controlli, luci RGB, OptiScaler, libreria giochi.
 Il menu non blocca i comandi del controller verso il gioco.
+
+## Amministratore
+
+Il controllo TDP usa le classi WMI di Lenovo, che richiedono l'amministratore. Si attiva da **Prestazioni → Controllo TDP**;
+da allora l'avvio con Windows usa un'attività pianificata. Attenzione: con un eseguibile in una cartella scrivibile
+dall'utente, un altro programma potrebbe sostituirlo e ottenere gli stessi permessi.
 
 ## Portable
 
 Le impostazioni stanno in `goshell.ini`, accanto all'eseguibile. Fuori dalla cartella vengono scritte solo le
-chiavi di registro che attivi dal menu (avvio automatico, Game Bar). Se sposti la cartella, avvialo una volta a mano.
+chiavi di registro che attivi dal menu (avvio automatico, Game Bar) e l'eventuale attività pianificata "Goshell". Se sposti la cartella, avvialo una volta a mano.
 
 ## Aggiornamento
 

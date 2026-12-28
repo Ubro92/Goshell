@@ -1,4 +1,5 @@
 //! Accesso a Windows: stato del sistema, audio, schermo, registro.
+use crate::settings::Settings;
 use std::ffi::c_void;
 use windows::core::{w, GUID, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, HWND};
@@ -72,28 +73,48 @@ pub fn reg_delete(root: HKEY, key: &str, name: &str) {
 // ---------- avvio automatico ----------
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
+pub fn elevated() -> bool {
+    unsafe { windows::Win32::UI::Shell::IsUserAnAdmin() }.as_bool()
+}
+
 fn run_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     Some(format!("\"{}\" --hidden", exe.display()))
 }
-pub fn autostart() -> bool {
-    reg_string(HKEY_CURRENT_USER, RUN, "Goshell").is_some()
+/// Con `admin=1` serve un'attività pianificata (ricordata in `task`), altrimenti la chiave Run.
+pub fn autostart(s: &Settings) -> bool {
+    s.get("task").is_some() || reg_string(HKEY_CURRENT_USER, RUN, "Goshell").is_some()
 }
-pub fn set_autostart(on: bool) -> bool {
-    match (on, run_command()) {
-        (true, Some(c)) => reg_set_string(HKEY_CURRENT_USER, RUN, "Goshell", &c),
-        _ => {
-            reg_delete(HKEY_CURRENT_USER, RUN, "Goshell");
-            !on
+pub fn set_autostart(s: &mut Settings, on: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    if s.get("task").is_some() {
+        // l'attività si può togliere solo da amministratore
+        if !elevated() || !crate::task::delete("Goshell") {
+            return false;
         }
+        s.remove("task");
+    }
+    reg_delete(HKEY_CURRENT_USER, RUN, "Goshell");
+    if !on {
+        return true;
+    }
+    if elevated() && s.flag("admin", false) {
+        let ok = crate::task::create("Goshell", &exe);
+        if ok {
+            s.set("task", exe.display());
+        }
+        ok
+    } else {
+        run_command().is_some_and(|c| reg_set_string(HKEY_CURRENT_USER, RUN, "Goshell", &c))
     }
 }
-/// Portable: se la cartella è stata spostata, riallinea il percorso di avvio.
-pub fn refresh_autostart() {
-    if let (Some(old), Some(new)) = (reg_string(HKEY_CURRENT_USER, RUN, "Goshell"), run_command()) {
-        if old != new {
-            set_autostart(true);
-        }
+/// Portable: se la cartella è stata spostata o i permessi sono cambiati, riallinea l'avvio.
+pub fn refresh_autostart(s: &mut Settings) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let moved_run = reg_string(HKEY_CURRENT_USER, RUN, "Goshell").is_some_and(|old| Some(old) != run_command() || (elevated() && s.flag("admin", false)));
+    let moved_task = elevated() && s.get("task").is_some_and(|p| p != exe.display().to_string());
+    if moved_run || moved_task {
+        set_autostart(s, true);
     }
 }
 
