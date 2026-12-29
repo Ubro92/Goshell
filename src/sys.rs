@@ -13,8 +13,12 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Shell::{ITaskbarList2, ShellExecuteW, TaskbarList};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, SetWindowPos, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
+};
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -367,4 +371,54 @@ pub fn reg_subkeys(root: HKEY, key: &str) -> Vec<String> {
         let _ = RegCloseKey(h);
     }
     out
+}
+
+// ---------- primo piano ----------
+thread_local! {
+    static TASKBAR: std::cell::OnceCell<Option<ITaskbarList2>> = const { std::cell::OnceCell::new() };
+}
+
+/// Dice alla barra delle applicazioni che la finestra occupa lo schermo (o non più).
+pub fn mark_fullscreen(hwnd: HWND, on: bool) {
+    TASKBAR.with(|t| {
+        let list = t.get_or_init(|| unsafe {
+            let list: ITaskbarList2 = CoCreateInstance(&TaskbarList, None, CLSCTX_ALL).ok()?;
+            list.HrInit().ok()?;
+            Some(list)
+        });
+        if let Some(list) = list {
+            unsafe {
+                let _ = list.MarkFullscreenWindow(hwnd, on);
+            }
+        }
+    });
+}
+
+/// Porta la finestra davanti a tutto, barra delle applicazioni compresa.
+pub fn claim_front(hwnd: HWND) {
+    unsafe {
+        // Aperta dal controller, Windows negherebbe il primo piano: un movimento
+        // del mouse nullo conta come input recente di questo processo.
+        let nothing = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
+        SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32);
+        if !SetForegroundWindow(hwnd).as_bool() {
+            // secondo tentativo agganciando l'input di chi è in primo piano
+            let front = GetForegroundWindow();
+            let other = GetWindowThreadProcessId(front, None);
+            let mine = GetCurrentThreadId();
+            if other != 0 && other != mine && !IsHungAppWindow(front).as_bool() && AttachThreadInput(mine, other, true).as_bool() {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = AttachThreadInput(mine, other, false);
+            }
+        }
+    }
+    raise(hwnd);
+}
+
+/// Solo l'ordine di sovrapposizione, senza toccare il fuoco.
+pub fn raise(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    mark_fullscreen(hwnd, true);
 }

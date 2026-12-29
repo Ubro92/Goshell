@@ -168,7 +168,8 @@ pub fn open(download: bool, drawer: Option<HWND>) {
         };
         LIB.with(|l| *l.borrow_mut() = Some(library));
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        sys::claim_front(hwnd);
+        SetTimer(crate::MAIN.get(), crate::TIMER_FRONT, 300, None);
     }
     breathing();
     refresh();
@@ -183,6 +184,7 @@ pub fn close(restore_focus: bool) {
         if restore_focus && GetForegroundWindow() == hwnd {
             let _ = SetForegroundWindow(previous);
         }
+        sys::mark_fullscreen(hwnd, false);
         let _ = DestroyWindow(hwnd);
     }
 }

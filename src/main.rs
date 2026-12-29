@@ -45,6 +45,7 @@ const WM_FOCUSLOST: u32 = WM_APP + 4;
 const WM_PADKEYS: u32 = WM_APP + 5;
 const WM_OPTI: u32 = WM_APP + 6;
 const TIMER_ANIM: usize = 5;
+pub(crate) const TIMER_FRONT: usize = 6;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
@@ -103,6 +104,23 @@ fn with_app(f: impl FnOnce(&mut App)) {
 
 fn drawer_hwnd() -> Option<HWND> {
     DRAWER.with(|d| d.try_borrow().ok().and_then(|d| d.as_ref().map(|d| d.hwnd)))
+}
+
+/// Ribadisce che menu e libreria stanno davanti alla barra di Windows.
+fn keep_front() {
+    if shelf::modal() {
+        return;
+    }
+    let ours: Vec<HWND> = [drawer_hwnd(), shelf::window()].into_iter().flatten().collect();
+    for &h in &ours {
+        sys::raise(h);
+    }
+    // il primo piano è di qualcun altro (spesso la barra stessa): si riprende
+    if let Some(&h) = ours.last() {
+        if !ours.contains(&unsafe { GetForegroundWindow() }) {
+            sys::claim_front(h);
+        }
+    }
 }
 
 fn run(e: Effect) {
@@ -550,11 +568,9 @@ fn show() {
             a.set_tab(0);
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
-        // Aperta dal controller, Windows negherebbe il primo piano: un movimento
-        // del mouse nullo conta come input recente di questo processo.
-        let nothing = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: MOUSEEVENTF_MOVE, ..Default::default() } } };
-        SendInput(&[nothing], std::mem::size_of::<INPUT>() as i32);
-        let _ = SetForegroundWindow(hwnd);
+        sys::claim_front(hwnd);
+        // la barra a volte si rialza mentre la finestra compare: si ribadisce
+        SetTimer(MAIN.get(), TIMER_FRONT, 300, None);
         SetTimer(MAIN.get(), TIMER_TICK, 1000, None);
         SetTimer(MAIN.get(), TIMER_PAD, 33, None);
         shelf::relayout(Some(hwnd));
@@ -580,6 +596,7 @@ fn hide() {
         if GetForegroundWindow() == hwnd {
             let _ = SetForegroundWindow(PREVIOUS.get());
         }
+        sys::mark_fullscreen(hwnd, false);
         let _ = DestroyWindow(hwnd);
         let _ = KillTimer(MAIN.get(), TIMER_TICK);
         SetTimer(MAIN.get(), TIMER_PAD, if shelf::window().is_some() { 33 } else { 100 }, None);
@@ -770,6 +787,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             TIMER_TICK => with_app(|a| a.tick()),
             TIMER_ANIM => animation_frame(),
+            TIMER_FRONT => {
+                let _ = KillTimer(hwnd, TIMER_FRONT);
+                keep_front();
+            }
             TIMER_LIGHTS => {
                 let _ = KillTimer(hwnd, TIMER_LIGHTS);
                 apply_lights();
