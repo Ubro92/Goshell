@@ -32,7 +32,7 @@ pub fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
 }
 
 pub fn reg_bytes(root: HKEY, key: &str, name: &str) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; 256];
+    let mut buf = vec![0u8; 2048];
     let mut len = buf.len() as u32;
     let r = unsafe {
         RegGetValueW(root, &HSTRING::from(key), &HSTRING::from(name), RRF_RT_ANY, None,
@@ -346,4 +346,25 @@ pub fn open(target: &str) {
     unsafe {
         ShellExecuteW(HWND::default(), w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
     }
+}
+
+/// Nomi delle sottochiavi (vuoto se la chiave non esiste).
+pub fn reg_subkeys(root: HKEY, key: &str) -> Vec<String> {
+    let mut out = vec![];
+    unsafe {
+        let mut h = HKEY::default();
+        if RegOpenKeyExW(root, &HSTRING::from(key), 0, KEY_READ, &mut h).is_err() {
+            return out;
+        }
+        for i in 0.. {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(h, i, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None).is_err() {
+                break;
+            }
+            out.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        let _ = RegCloseKey(h);
+    }
+    out
 }

@@ -17,6 +17,8 @@ pub const CUSTOM: usize = 3;
 /// (nome, id): dispositivo CPU, funzione, modalità personalizzata (0xFF).
 pub const LIMITS: [(&str, u32); 3] = [("TDP (SPL)", 0x0102_FF00), ("Picco breve (SPPT)", 0x0101_FF00), ("Picco istantaneo (FPPT)", 0x0103_FF00)];
 const FAN_RPM: u32 = 0x0403_0001;
+const CHARGE_LIMIT: u32 = 0x0301_0001;
+const FULL_FAN: u32 = 0x0402_0000;
 
 #[derive(Clone, Copy)]
 pub struct Range {
@@ -73,12 +75,28 @@ impl Lenovo {
     pub fn fan_rpm(&self) -> Option<u32> {
         self.feature(FAN_RPM).filter(|&r| r < 20_000)
     }
+    /// Ricarica fermata all'80% (`None` se il firmware non lo prevede).
+    pub fn charge_limit(&self) -> Option<bool> {
+        self.feature(CHARGE_LIMIT).filter(|&v| v <= 1).map(|v| v == 1)
+    }
+    pub fn full_fan(&self) -> Option<bool> {
+        self.feature(FULL_FAN).filter(|&v| v <= 1).map(|v| v == 1)
+    }
+    pub fn set_charge_limit(&self, on: bool) -> bool {
+        self.set_feature(CHARGE_LIMIT, on as u32)
+    }
+    pub fn set_full_fan(&self, on: bool) -> bool {
+        self.set_feature(FULL_FAN, on as u32)
+    }
+    fn set_feature(&self, id: u32, v: u32) -> bool {
+        let Some(path) = self.other.as_ref() else { return false };
+        self.wmi.call(OTHER, path, "SetFeatureValue", &[("IDs", id), ("value", v)], None).is_ok()
+    }
     pub fn limit(&self, i: usize) -> Option<u32> {
         self.feature(LIMITS[i].1)
     }
     fn write_limit(&self, i: usize, v: u32) -> bool {
-        let Some(path) = self.other.as_ref() else { return false };
-        self.wmi.call(OTHER, path, "SetFeatureValue", &[("IDs", LIMITS[i].1), ("value", v)], None).is_ok()
+        self.set_feature(LIMITS[i].1, v)
     }
 
     /// Imposta un limite mantenendo SPL <= SPPT <= FPPT, sempre dentro gli intervalli del firmware.
@@ -130,6 +148,7 @@ pub fn report() -> String {
     match Lenovo::open() {
         None => s += "Controllo prestazioni: non attivo\n",
         Some(l) => {
+            s += &format!("Limite ricarica: {:?}\nVentola al massimo: {:?}\n", l.charge_limit(), l.full_fan());
             s += &format!("Modalità: {:?}\nTemperatura CPU: {:?}\nVentola rpm: {:?}\n", l.mode(), l.cpu_temp(), l.fan_rpm());
             for (i, (name, _)) in LIMITS.iter().enumerate() {
                 let r = l.ranges[i].map(|r| (r.min, r.max, r.step));

@@ -17,6 +17,14 @@ const SET_FEATURE: u8 = 0x04;
 const GET_RGB: u8 = 0x0F;
 const SET_RGB: u8 = 0x10;
 const FEATURE_LIGHT: u8 = 0x08;
+const FEATURE_TOUCHPAD: u8 = 0x07;
+const FEATURE_SLEEP: u8 = 0x09;
+const GET_MOTOR: u8 = 0x05;
+const SET_MOTOR: u8 = 0x06;
+const MOTOR_INTENSITY: u8 = 0x02;
+/// Destinatari: 0 = gamepad nel suo insieme, 3 = controller sinistro, 4 = destro.
+const ALL: u8 = 0;
+const SIDES: [u8; 2] = [3, 4];
 const MODE_SEL: u8 = 0x02;
 const PROFILE_SEL: u8 = 0x03;
 const MODE_CUSTOM: u8 = 2;
@@ -24,6 +32,7 @@ const MODE_CUSTOM: u8 = 2;
 const PROFILE: u8 = 3;
 
 pub const EFFECTS: [&str; 4] = ["Fisso", "Respiro", "Cromia", "Arcobaleno"];
+pub const VIBRATION: [&str; 4] = ["Spenta", "Bassa", "Media", "Alta"];
 pub const PALETTE: [(u8, u8, u8); 8] =
     [(255, 0, 0), (255, 90, 0), (255, 200, 0), (0, 255, 40), (0, 220, 255), (0, 60, 255), (160, 0, 255), (255, 255, 255)];
 
@@ -79,6 +88,15 @@ impl Config {
     }
 }
 
+/// Impostazioni dei controller; `None` = il controller non permette di saperlo.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct Controls {
+    /// Indice in `VIBRATION`.
+    pub vibration: Option<usize>,
+    pub touchpad: Option<bool>,
+    pub sleep: Option<u32>,
+}
+
 pub struct Lights {
     dev: Dev,
     /// Il controller ha risposto al protocollo nuovo: i comandi vengono confermati.
@@ -94,7 +112,11 @@ fn candidates() -> Vec<Info> {
 
 /// Invia un comando del protocollo nuovo e restituisce i dati della risposta.
 fn request(dev: &Dev, command: u8, index: u8, data: &[u8]) -> Option<Vec<u8>> {
-    let mut packet = vec![0x05, 0x00, command, index, 0x00];
+    request_to(dev, ALL, command, index, data)
+}
+
+fn request_to(dev: &Dev, target: u8, command: u8, index: u8, data: &[u8]) -> Option<Vec<u8>> {
+    let mut packet = vec![0x05, 0x00, command, index, target];
     packet.extend_from_slice(data);
     packet.resize(hid::REPORT, 0);
     dev.flush();
@@ -105,7 +127,7 @@ fn request(dev: &Dev, command: u8, index: u8, data: &[u8]) -> Option<Vec<u8>> {
     loop {
         let left = end.checked_duration_since(Instant::now())?.as_millis() as u32;
         let r = dev.read(left.max(1))?;
-        if r.len() > 5 && r[0] == 0x04 && r[1] == 0x00 && r[2] == command && r[3] == index && r[4] == 0x00 {
+        if r.len() > 5 && r[0] == 0x04 && r[1] == 0x00 && r[2] == command && r[3] == index && r[4] == target {
             return Some(r[5..].to_vec());
         }
     }
@@ -140,6 +162,43 @@ impl Lights {
         c.brightness = (p[4] as u32).min(100);
         c.speed = 100 - (p[5] as u32).min(100);
         Some(c)
+    }
+
+    /// Vibrazione, touchpad e sospensione. Il protocollo classico non permette di leggerli.
+    pub fn controls(&self) -> Controls {
+        if !self.confirmed {
+            return Controls::default();
+        }
+        let first = |r: Option<Vec<u8>>| r.and_then(|d| d.first().copied());
+        Controls {
+            // 1 = spenta ... 4 = alta
+            vibration: first(request(&self.dev, GET_MOTOR, MOTOR_INTENSITY, &[])).filter(|v| (1..=4).contains(v)).map(|v| v as usize - 1),
+            touchpad: first(request(&self.dev, GET_FEATURE, FEATURE_TOUCHPAD, &[])).filter(|v| (1..=2).contains(v)).map(|v| v == 1),
+            sleep: first(request_to(&self.dev, SIDES[0], GET_FEATURE, FEATURE_SLEEP, &[])).map(u32::from),
+        }
+    }
+
+    pub fn set_vibration(&self, level: usize) -> bool {
+        let level = level.min(3) as u8;
+        if self.confirmed {
+            request(&self.dev, SET_MOTOR, MOTOR_INTENSITY, &[level + 1]).is_some_and(|d| d[0] == 0)
+        } else {
+            SIDES.iter().all(|&s| self.dev.write(&[0x05, 0x06, 0x67, 0x02, s, level, 0x01], 0xCD))
+        }
+    }
+
+    pub fn set_touchpad(&self, on: bool) -> bool {
+        if self.confirmed {
+            request(&self.dev, SET_FEATURE, FEATURE_TOUCHPAD, &[if on { 1 } else { 2 }]).is_some_and(|d| d[0] == 0)
+        } else {
+            self.dev.write(&[0x05, 0x06, 0x6B, 0x02, 0x04, on as u8, 0x01], 0xCD)
+        }
+    }
+
+    /// Minuti di inattività prima della sospensione dei due controller (solo protocollo nuovo).
+    pub fn set_sleep(&self, minutes: u32) -> bool {
+        let m = minutes.clamp(1, 255) as u8;
+        self.confirmed && SIDES.iter().all(|&s| request_to(&self.dev, s, SET_FEATURE, FEATURE_SLEEP, &[m]).is_some_and(|d| d[0] == 0))
     }
 
     /// Falso se un comando non è partito o il controller lo ha rifiutato.
@@ -201,6 +260,7 @@ pub fn report() -> String {
             if let Some(c) = l.current() {
                 s += &format!("Stato letto: {c:?}\r\n");
             }
+            s += &format!("{:?}\r\n", l.controls());
         }
     }
     s

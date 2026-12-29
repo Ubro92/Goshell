@@ -1,0 +1,190 @@
+//! Cartella `library` accanto al programma, più i dati di GameShelf (solo in lettura).
+use super::scan::{self, json, s, Game};
+use serde_json::{json as j, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Default)]
+pub struct Data {
+    /// Titoli corretti (id gioco -> titolo).
+    pub titles: HashMap<String, String>,
+    pub hidden: HashSet<String>,
+    /// Ultimo avvio, in tick .NET come in GameShelf.
+    pub recent: HashMap<String, u64>,
+    pub alpha: bool,
+    /// Store spenti.
+    pub off: HashSet<String>,
+    /// Giochi aggiunti a mano in GameShelf.
+    pub manual: Vec<Game>,
+    /// Copertine verticali scelte a mano in GameShelf (id -> file).
+    pub chosen: HashMap<String, String>,
+    /// Cartella delle copertine già scaricate da GameShelf.
+    pub gameshelf_covers: Option<PathBuf>,
+}
+
+pub fn dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("library"))).unwrap_or_else(|| "library".into())
+}
+
+pub fn ticks() -> u64 {
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    (unix + 62_135_596_800) * 10_000_000
+}
+
+/// `LocalState` del widget GameShelf, se è installato.
+pub fn gameshelf() -> Option<PathBuf> {
+    let packages = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Packages");
+    std::fs::read_dir(packages)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("GameShelf.Widget_"))
+        .map(|e| e.path().join("LocalState"))
+        .find(|p| p.join("user.json").is_file())
+}
+
+fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string)
+}
+
+impl Data {
+    /// Prima i dati di GameShelf, poi quelli scritti da Goshell, che hanno la precedenza.
+    pub fn load() -> Data {
+        let mut d = Data::default();
+        if let Some(gs) = gameshelf() {
+            if let Some(u) = json(&gs.join("user.json")) {
+                d.merge_gameshelf(&u);
+            }
+            d.gameshelf_covers = Some(gs.join("covers"));
+        }
+        if let Some(own) = json(&dir().join("user.json")) {
+            d.merge_own(&own);
+        }
+        d
+    }
+
+    fn merge_gameshelf(&mut self, u: &Value) {
+        for (id, t) in u["Titles"].as_object().into_iter().flatten() {
+            if let Some(t) = t.as_str() {
+                self.titles.insert(id.clone(), t.into());
+            }
+        }
+        self.hidden.extend(strings(&u["Hidden"]));
+        for (id, t) in u["Recent"].as_object().into_iter().flatten() {
+            self.recent.insert(id.clone(), t.as_u64().unwrap_or(0));
+        }
+        self.alpha = s(u, "TileSort") == "alpha";
+        self.off.extend(u["Sources"].as_object().into_iter().flatten().filter(|(_, on)| on.as_bool() == Some(false)).map(|(k, _)| k.clone()));
+        for m in u["Manual"].as_array().into_iter().flatten() {
+            let g = Game {
+                id: s(m, "Id").into(),
+                name: s(m, "Name").into(),
+                source: "manual".into(),
+                kind: s(m, "Kind").into(),
+                target: s(m, "Target").into(),
+                args: s(m, "Args").into(),
+                work_dir: s(m, "WorkDir").into(),
+                cover: String::new(),
+            };
+            if !g.id.is_empty() && !g.target.is_empty() {
+                self.manual.push(g);
+            }
+        }
+        for (key, path) in u["CoverPaths"].as_object().into_iter().flatten() {
+            if let (Some((id, "vertical")), Some(p)) = (key.rsplit_once('|'), path.as_str()) {
+                self.chosen.insert(id.into(), p.into());
+            }
+        }
+    }
+
+    fn merge_own(&mut self, u: &Value) {
+        self.hidden.extend(strings(&u["hidden"]));
+        for id in strings(&u["shown"]) {
+            self.hidden.remove(&id);
+        }
+        for (id, t) in u["recent"].as_object().into_iter().flatten() {
+            let t = t.as_u64().unwrap_or(0);
+            let e = self.recent.entry(id.clone()).or_insert(t);
+            *e = (*e).max(t);
+        }
+        if let Some(a) = u["alpha"].as_bool() {
+            self.alpha = a;
+        }
+    }
+
+    /// Scrive solo quello che appartiene a Goshell; GameShelf non viene mai modificato.
+    pub fn save(&self, shown: &HashSet<String>) {
+        let v = j!({ "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha });
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(dir().join("user.json"), v.to_string());
+    }
+
+    /// Id che Goshell ha rimesso in vista (serve a non farli tornare nascosti da GameShelf).
+    pub fn shown() -> HashSet<String> {
+        json(&dir().join("user.json")).map(|u| strings(&u["shown"]).collect()).unwrap_or_default()
+    }
+
+    /// Aggiunge i giochi manuali e i titoli corretti, poi ordina.
+    pub fn arrange(&self, games: &mut Vec<Game>) {
+        for m in &self.manual {
+            if !games.iter().any(|g| g.id == m.id) {
+                games.push(m.clone());
+            }
+        }
+        for g in games.iter_mut() {
+            if let Some(t) = self.titles.get(&g.id) {
+                g.name = t.clone();
+            }
+        }
+        games.sort_by_cached_key(|g| {
+            let recent = if self.alpha { 0 } else { self.recent.get(&g.id).copied().unwrap_or(0) };
+            (std::cmp::Reverse(recent), g.name.to_lowercase())
+        });
+    }
+}
+
+/// Ultimo elenco trovato: si mostra subito mentre la nuova ricerca lavora.
+pub fn load_cache() -> Vec<Game> {
+    let v = json(&dir().join("games.json")).unwrap_or_default();
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .map(|g| {
+            let f = |k| s(g, k).to_string();
+            Game { id: f("id"), name: f("name"), source: f("source"), kind: f("kind"), target: f("target"), args: f("args"), work_dir: f("work_dir"), cover: f("cover") }
+        })
+        .collect()
+}
+
+pub fn save_cache(games: &[scan::Game]) {
+    let v: Vec<Value> = games
+        .iter()
+        .map(|g| j!({"id": g.id, "name": g.name, "source": g.source, "kind": g.kind, "target": g.target, "args": g.args, "work_dir": g.work_dir, "cover": g.cover}))
+        .collect();
+    let _ = std::fs::create_dir_all(dir());
+    let _ = std::fs::write(dir().join("games.json"), Value::Array(v).to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gameshelf_choices_are_imported_and_own_data_wins() {
+        let mut d = Data::default();
+        d.merge_gameshelf(&j!({
+            "Titles": {"epic:abc": "Nome giusto"}, "Hidden": ["steam:1", "steam:2"],
+            "Recent": {"steam:3": 50u64}, "TileSort": "recent", "Sources": {"ea": false, "gog": true},
+            "Manual": [{"Id": "manual:x", "Name": "Emulatore", "Kind": "exe", "Target": "C:\\e.exe"}],
+            "CoverPaths": {"steam:3|vertical": "D:\\c.jpg", "steam:3|horizontal": "D:\\h.jpg"}
+        }));
+        d.merge_own(&j!({"shown": ["steam:2"], "recent": {"steam:3": 10u64}}));
+        assert!(d.hidden.contains("steam:1") && !d.hidden.contains("steam:2"));
+        assert_eq!((d.recent["steam:3"], d.off.contains("ea"), d.off.contains("gog")), (50, true, false));
+        assert_eq!(d.chosen["steam:3"], "D:\\c.jpg");
+        let game = |id: &str, name: &str| Game { id: id.into(), name: name.into(), ..Default::default() };
+        let mut games = vec![game("epic:abc", "zzz"), game("steam:3", "Ultimo giocato")];
+        d.arrange(&mut games);
+        assert_eq!(games.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["Ultimo giocato", "Emulatore", "Nome giusto"]);
+    }
+}

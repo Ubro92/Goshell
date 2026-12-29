@@ -6,6 +6,7 @@ mod draw;
 mod hid;
 mod icons;
 mod lenovo;
+mod library;
 mod lights;
 mod pad;
 mod settings;
@@ -17,6 +18,7 @@ mod update;
 mod wmi;
 
 use app::{App, Effect, Nav};
+use library::view as shelf;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE: u32 = WM_APP + 2;
 const WM_SHOWDRAWER: u32 = WM_APP + 3;
+const WM_FOCUSLOST: u32 = WM_APP + 4;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
@@ -103,6 +106,7 @@ fn run(e: Effect) {
             }
         }
         Effect::CheckUpdate => check_update(),
+        Effect::Library => open_library(),
         Effect::Elevate => elevate(),
         Effect::Lights => unsafe {
             SetTimer(MAIN.get(), TIMER_LIGHTS, 150, None);
@@ -111,6 +115,25 @@ fn run(e: Effect) {
             hide();
             let _ = DestroyWindow(MAIN.get());
         },
+    }
+}
+
+fn open_library() {
+    let download = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("covers", true))).unwrap_or(true));
+    shelf::open(download, drawer_hwnd());
+}
+
+/// Libreria e tendina restano aperte finché il fuoco è su una delle due.
+fn focus_lost() {
+    let front = unsafe { GetForegroundWindow() };
+    if Some(front) == drawer_hwnd() || Some(front) == shelf::window() {
+        return;
+    }
+    // durante la conferma del modo video non si chiude
+    let keep = APP.with(|a| a.try_borrow().map_or(true, |a| a.as_ref().is_some_and(|a| matches!(a.sub, app::Sub::Keep { .. }))));
+    if !keep {
+        hide();
+        shelf::close(false);
     }
 }
 
@@ -268,6 +291,7 @@ fn tray_menu(hwnd: HWND) {
         let auto = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| sys::autostart(&a.settings))));
         let auto = if auto == Some(true) { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(m, MF_STRING, 1, w!("Apri"));
+        let _ = AppendMenuW(m, MF_STRING, 5, w!("Libreria giochi"));
         let _ = AppendMenuW(m, MF_STRING | auto, 2, w!("Avvia con Windows"));
         let _ = AppendMenuW(m, MF_STRING, 3, w!("Cerca aggiornamenti"));
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -279,6 +303,7 @@ fn tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(m);
         match cmd.0 {
             1 => show(),
+            5 => open_library(),
             2 => {
                 with_app(|a| {
                     let on = !sys::autostart(&a.settings);
@@ -370,6 +395,7 @@ fn show() {
         let _ = SetForegroundWindow(hwnd);
         SetTimer(MAIN.get(), TIMER_TICK, 1000, None);
         SetTimer(MAIN.get(), TIMER_PAD, 33, None);
+        shelf::relayout(Some(hwnd));
     }
 }
 
@@ -394,7 +420,8 @@ fn hide() {
         }
         let _ = DestroyWindow(hwnd);
         let _ = KillTimer(MAIN.get(), TIMER_TICK);
-        SetTimer(MAIN.get(), TIMER_PAD, 100, None);
+        SetTimer(MAIN.get(), TIMER_PAD, if shelf::window().is_some() { 33 } else { 100 }, None);
+        shelf::relayout(None);
     }
 }
 
@@ -476,7 +503,7 @@ unsafe extern "system" fn drawer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         WM_ERASEBKGND => return LRESULT(1),
         WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
             // si chiude dopo, fuori dal cambio di attivazione
-            let _ = PostMessageW(MAIN.get(), WM_SHOWDRAWER, WPARAM(1), LPARAM(hwnd.0 as isize));
+            let _ = PostMessageW(MAIN.get(), WM_FOCUSLOST, WPARAM(0), LPARAM(0));
         }
         WM_KEYDOWN => {
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -558,7 +585,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     match msg {
         WM_TIMER => match wp.0 {
             TIMER_PAD => {
-                let open = drawer_hwnd().is_some();
+                let drawer = drawer_hwnd();
+                let library = shelf::window();
+                let open = drawer.is_some() || library.is_some();
                 let combo_on = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("combo", true))).unwrap_or(true));
                 // chiusa e senza combinazione: nessuna lettura dei controller
                 if !open && !combo_on {
@@ -566,14 +595,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 let ev = PAD.with(|p| p.borrow_mut().poll(open));
                 if ev.combo && combo_on {
-                    if open {
+                    if drawer.is_some() {
                         hide();
                     } else {
                         show();
                     }
                 }
                 for n in ev.nav {
-                    if drawer_hwnd().is_some() {
+                    let front = GetForegroundWindow();
+                    if shelf::window() == Some(front) {
+                        shelf::nav(n);
+                    } else if drawer_hwnd().is_some() {
                         with_app(|a| a.nav(n));
                     }
                 }
@@ -589,6 +621,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             _ => {}
         },
+        WM_HOTKEY if wp.0 == 2 => {
+            if shelf::window().is_some() {
+                shelf::close(true);
+            } else {
+                open_library();
+            }
+        }
         WM_HOTKEY => {
             if drawer_hwnd().is_some() {
                 hide();
@@ -596,17 +635,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 show();
             }
         }
-        WM_SHOWDRAWER => {
-            if wp.0 == 0 {
-                show();
-            } else if drawer_hwnd().is_some_and(|h| h.0 as isize == lp.0 && GetForegroundWindow() != h) {
-                // durante la conferma del modo video non si chiude
-                let keep = APP.with(|a| a.try_borrow().map_or(true, |a| a.as_ref().is_some_and(|a| matches!(a.sub, app::Sub::Keep { .. }))));
-                if !keep {
-                    hide();
-                }
-            }
-        }
+        WM_SHOWDRAWER => show(),
+        WM_FOCUSLOST => focus_lost(),
+        shelf::WM_GAMES => shelf::games_found(lp.0),
+        shelf::WM_COVERS => shelf::covers_arrived(),
         WM_TRAY => match lp.0 as u32 {
             WM_LBUTTONUP => show(),
             WM_RBUTTONUP => tray_menu(hwnd),
@@ -712,10 +744,14 @@ fn main() {
         }
         add_tray(main);
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
+        let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
+        shelf::register();
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_LIGHTS, 3000, None);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
-        if !has("--hidden") {
+        if has("--library") {
+            open_library();
+        } else if !has("--hidden") {
             show();
         }
         let mut msg = MSG::default();

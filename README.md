@@ -11,6 +11,7 @@ Un solo eseguibile portable.
 | Azione | Comando |
 |---|---|
 | Apri / chiudi | `Ctrl+Alt+G`, Vista + Menu, icona di notifica |
+| Libreria giochi | `Ctrl+Alt+L`, prima voce di Rapide, menu dell'icona di notifica |
 | Cambia scheda | LB / RB, `Q` / `E` |
 | Muoviti e conferma | croce o levetta sinistra, A, frecce, Invio, tocco |
 | Indietro | B, `Esc` |
@@ -18,16 +19,25 @@ Un solo eseguibile portable.
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
-## Cosa fa la versione 0.3
+## Cosa fa la versione 0.4
 
-- **Rapide** (personalizzabile): CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
-- **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; in Personalizzato TDP (SPL, SPPT, FPPT) entro i limiti dichiarati dal firmware; temperatura CPU e giri ventola.
-- **Luci**: LED dei controller (acceso/spento, effetto, colore di Windows o fisso, luminosità, velocità), riapplicati all'avvio e dopo la sospensione. Ancora da verificare su hardware reale. Legion Space, se attivo, può sovrascriverli.
+- **Rapide** (personalizzabile): libreria, CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
+- **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; TDP (SPL, SPPT, FPPT) entro i limiti del firmware; temperatura e ventola; ventola al massimo e ricarica fino all'80% se il firmware li espone.
 - **Schermo**: risoluzione e frequenza, con ripristino automatico dopo 15 secondi senza conferma.
-- **Sistema**: avvio con Windows, disattivazione Game Bar, lettura di `DeviceForm`, diagnostica, aggiornamento.
+- **Controller**: vibrazione, touchpad, sospensione da inattivi, luci degli analogici.
+- **Sistema**: avvio con Windows, copertine, disattivazione Game Bar, `DeviceForm`, diagnostica, aggiornamento.
+- **Libreria**: a tutto schermo, giochi di Steam, Epic, Xbox, GOG, Ubisoft, EA e Rockstar. Y nasconde, X aggiorna, LB/RB cambia store.
 
-Non ancora presenti: curve ventole, limite di carica, mappatura dei controlli e combo con i tasti Legion, OptiScaler, libreria giochi.
+Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller e luci.
+Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, mappatura e combo con i tasti Legion, OptiScaler.
 Il menu non blocca i comandi del controller verso il gioco.
+
+## Libreria e GameShelf
+
+Se il widget GameShelf è installato, Goshell ne legge (senza modificarli) titoli, nascosti, recenti, ordine,
+giochi aggiunti a mano e copertine. I dati di Goshell stanno in `library`, accanto all'eseguibile.
+Le copertine mancanti si cercano su Steam inviando il titolo del gioco; si disattiva da **Sistema → Scarica le copertine**.
+Per usare un'immagine propria: `library\covers\<id>.custom.jpg` (per esempio `steam_620.custom.jpg`).
 
 ## Amministratore
 

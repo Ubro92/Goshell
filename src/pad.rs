@@ -78,6 +78,7 @@ impl Pad {
                 (XINPUT_GAMEPAD_LEFT_SHOULDER, Nav::PrevTab),
                 (XINPUT_GAMEPAD_RIGHT_SHOULDER, Nav::NextTab),
                 (XINPUT_GAMEPAD_Y, Nav::Edit),
+                (XINPUT_GAMEPAD_X, Nav::Refresh),
             ];
             let now = Instant::now();
             for (i, (bit, nav)) in map.iter().enumerate() {

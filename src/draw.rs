@@ -6,6 +6,8 @@ use windows::Win32::Foundation::{BOOL, HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -145,6 +147,46 @@ impl Canvas {
         unsafe {
             self.brush.SetColor(&c.f());
             self.rt.DrawText(&text, &self.formats[&key], &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    /// Carica un'immagine già ridotta quanto basta a coprire `w`x`h` DIP: in memoria resta solo quello.
+    pub fn image(&self, path: &std::path::Path, w: f32, h: f32) -> Option<ID2D1Bitmap> {
+        let name = HSTRING::from(path.as_os_str());
+        unsafe {
+            let (mut dx, mut dy) = (96.0, 96.0);
+            self.rt.GetDpi(&mut dx, &mut dy);
+            let (pw, ph) = (w * dx / 96.0, h * dy / 96.0);
+            let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let decoder = wic.CreateDecoderFromFilename(&name, None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let (mut iw, mut ih) = (0, 0);
+            frame.GetSize(&mut iw, &mut ih).ok()?;
+            let k = (pw / iw.max(1) as f32).max(ph / ih.max(1) as f32);
+            let scaler = wic.CreateBitmapScaler().ok()?;
+            scaler.Initialize(&frame, (iw as f32 * k).ceil() as u32, (ih as f32 * k).ceil() as u32, WICBitmapInterpolationModeFant).ok()?;
+            let converter = wic.CreateFormatConverter().ok()?;
+            converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dx,
+                dpiY: dy,
+            };
+            self.rt.CreateBitmapFromWicBitmap(&converter, Some(&props)).ok()
+        }
+    }
+
+    /// Disegna l'immagine centrata in `r`, con gli angoli arrotondati.
+    pub fn picture(&self, b: &ID2D1Bitmap, r: Rect, radius: f32) {
+        unsafe {
+            let size = b.GetSize();
+            let props = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: r.x - (size.width - r.w) / 2.0, M32: r.y - (size.height - r.h) / 2.0 },
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(b, None, Some(&props)) else { return };
+            let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
+            self.rt.FillRoundedRectangle(&rr, &brush);
         }
     }
 

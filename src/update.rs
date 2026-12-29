@@ -30,7 +30,7 @@ impl Drop for Handle {
 }
 
 /// GET https. Restituisce (codice HTTP, corpo). I reindirizzamenti li segue WinHTTP.
-fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
+pub fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
     let rest = url.strip_prefix("https://").ok_or("indirizzo non https")?;
     let (host, path) = rest.split_once('/').ok_or("indirizzo non valido")?;
     let err = |_| "connessione non riuscita".to_string();

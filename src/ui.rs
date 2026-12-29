@@ -39,6 +39,13 @@ pub enum Id {
     LightColor,
     LightBri,
     LightSpeed,
+    Vibration,
+    Touchpad,
+    PadSleep,
+    ChargeLimit,
+    FullFan,
+    Library,
+    Covers,
 }
 
 pub enum Kind {
@@ -125,18 +132,18 @@ pub struct Layout {
 }
 
 pub const TABS: [(Icon, &str); 5] =
-    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::LIGHT, "Luci"), (ic::SETTINGS, "Sistema")];
+    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::GAMES, "Controller"), (ic::SETTINGS, "Sistema")];
 
 pub struct Theme {
-    bg: Color,
-    card: Color,
-    line: Color,
-    ctl: Color,
-    tx: Color,
-    mut_: Color,
-    stroke: Color,
-    ac: Color,
-    on: Color,
+    pub bg: Color,
+    pub card: Color,
+    pub line: Color,
+    pub ctl: Color,
+    pub tx: Color,
+    pub mut_: Color,
+    pub stroke: Color,
+    pub ac: Color,
+    pub on: Color,
 }
 impl Theme {
     pub fn new(light: bool, (r, g, b): (u8, u8, u8)) -> Self {

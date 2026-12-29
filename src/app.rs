@@ -15,6 +15,7 @@ pub enum Effect {
     /// Chiude la tendina e poi invia la scorciatoia.
     KeysAfterClose(Vec<VIRTUAL_KEY>),
     CheckUpdate,
+    Library,
     /// Riavvia il programma come amministratore.
     Elevate,
     /// Invia le luci fra poco (il trascinamento genera molti eventi).
@@ -43,6 +44,8 @@ pub enum Nav {
     PrevTab,
     NextTab,
     Edit,
+    /// Usato dalla libreria.
+    Refresh,
 }
 
 const QUICK: [(&str, &str, bool); 10] = [
@@ -86,6 +89,7 @@ pub struct App {
     /// Aperto alla prima visita della scheda Luci, chiuso con la tendina.
     pub lights: Option<Lights>,
     pub light: lights::Config,
+    pub controls: lights::Controls,
 }
 
 impl App {
@@ -106,6 +110,7 @@ impl App {
             lenovo: None,
             lights: None,
             light: Default::default(),
+            controls: Default::default(),
         }
     }
 
@@ -248,6 +253,7 @@ impl App {
             }
             Sub::None => match self.tab {
                 0 => {
+                    v.push(Item::new(Id::Library, Kind::Button("›".into()), "Libreria giochi").icon(ic::GAMES));
                     for (i, on) in self.quick() {
                         if on {
                             self.quick_item(QUICK[i].0, &mut v);
@@ -255,7 +261,7 @@ impl App {
                     }
                 }
                 1 => self.performance(&mut v),
-                3 => self.lighting(&mut v),
+                3 => self.controller(&mut v),
                 2 => {
                     self.quick_item("bri", &mut v);
                     self.quick_item("res", &mut v);
@@ -267,6 +273,8 @@ impl App {
                     v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart(&self.settings)), "Avvia con Windows").icon(ic::POWER));
                     v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Scorciatoia da tastiera: Ctrl+Alt+G").icon(ic::GAMES));
                     v.push(Item::new(Id::Update, Kind::Button(format!("v{} ›", crate::update::CURRENT)), "Cerca aggiornamenti").icon(ic::SYNC));
+                    v.push(Item::header("Libreria"));
+                    v.push(Item::new(Id::Covers, Kind::Toggle(self.settings.flag("covers", true)), "Scarica le copertine").desc("Cerca i titoli mancanti sul negozio Steam").icon(ic::SYNC));
                     v.push(Item::header("Windows"));
                     v.push(Item::new(Id::GameBar, Kind::Toggle(sys::gamebar_disabled()), "Disattiva Game Bar").desc("Si perde anche la sua registrazione").icon(ic::CLOSE));
                     let form = match sys::device_form() {
@@ -283,14 +291,30 @@ impl App {
         v
     }
 
-    fn lighting(&self, v: &mut Vec<Item>) {
+    fn controller(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
         let Some(l) = &self.lights else {
             v.push(Item::info("Controller non trovati", "Servono i controller Legion Go collegati"));
             return;
         };
+        v.push(Item::header("Vibrazione e touchpad"));
+        v.push(Item::new(Id::Vibration, Kind::Seg { options: lights::VIBRATION.to_vec(), sel: self.controls.vibration }, "Vibrazione").icon(ic::GAMES));
+        v.push(Item::new(Id::Touchpad, Kind::Toggle(self.controls.touchpad.unwrap_or(true)), "Touchpad").icon(ic::FULLSCREEN));
+        if let Some(m) = self.controls.sleep {
+            v.push(Item::new(Id::PadSleep, Kind::Slider { v: m.clamp(1, 60), min: 1, max: 60, step: 1, unit: " min" }, "Sospensione da inattivi").icon(ic::POWER));
+        }
+        v.push(Item::header("Luci degli analogici"));
+        self.lighting(v);
+        v.push(Item::info(
+            if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
+            if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
+        ));
+    }
+
+    fn lighting(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
         let c = self.light;
-        v.push(Item::new(Id::LightOn, Kind::Toggle(c.on), "Luci dei controller").icon(ic::LIGHT));
+        v.push(Item::new(Id::LightOn, Kind::Toggle(c.on), "Luci").icon(ic::LIGHT));
         if !c.on {
             return;
         }
@@ -306,10 +330,6 @@ impl App {
         if c.effect > 0 {
             v.push(Item::new(Id::LightSpeed, Kind::Slider { v: c.speed, min: 0, max: 100, step: 5, unit: "%" }, "Velocità").icon(ic::SPEED));
         }
-        v.push(Item::info(
-            if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
-            if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
-        ));
     }
 
     fn open_lights(&mut self) {
@@ -317,6 +337,12 @@ impl App {
             return;
         }
         self.lights = Lights::open();
+        // il protocollo classico non si legge: valgono le ultime scelte fatte qui
+        self.controls = self.lights.as_ref().map(Lights::controls).unwrap_or_default();
+        if self.lights.as_ref().is_some_and(|l| !l.confirmed) {
+            self.controls.vibration = self.settings.get("vibration").and_then(|v| v.parse().ok()).filter(|&v| v < 4);
+            self.controls.touchpad = self.settings.get("touchpad").map(|v| v == "1");
+        }
         self.light = lights::Config::load(&self.settings);
         // finché non si tocca nulla, si mostra quello che c'è sul controller
         if !lights::Config::managed(&self.settings) {
@@ -367,6 +393,12 @@ impl App {
             }
         }
         v.push(windows_mode());
+        if let Some(on) = l.full_fan() {
+            v.push(Item::new(Id::FullFan, Kind::Toggle(on), "Ventola al massimo").icon(ic::SYNC));
+        }
+        if let Some(on) = l.charge_limit() {
+            v.push(Item::new(Id::ChargeLimit, Kind::Toggle(on), "Ferma la ricarica all'80%").desc("Allunga la vita della batteria").icon(ic::POWER));
+        }
         v.push(Item::new(Id::Admin, Kind::Toggle(admin), "Controllo TDP").desc("Permessi di amministratore").icon(ic::SPEED));
     }
 
@@ -391,7 +423,7 @@ impl App {
         self.sub = Sub::None;
         self.focus = 0;
         self.scroll = 0.0;
-        if ui::TABS[self.tab].1 == "Luci" {
+        if ui::TABS[self.tab].1 == "Controller" {
             self.open_lights();
         }
         self.refresh();
@@ -464,6 +496,15 @@ impl App {
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
             Id::LightSpeed => self.set_light(|c| c.speed = v),
+            Id::PadSleep => {
+                if self.controls.sleep != Some(v) {
+                    if self.lights.as_ref().is_some_and(|l| l.set_sleep(v)) {
+                        self.controls.sleep = Some(v);
+                    } else {
+                        self.say("Il controller non ha accettato il tempo");
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -505,6 +546,30 @@ impl App {
             Id::LightOn => self.set_light(|c| c.on = !c.on),
             Id::LightAccent => self.set_light(|c| c.accent = !c.accent),
             Id::Admin => self.toggle_admin(),
+            Id::Touchpad => {
+                let on = !self.controls.touchpad.unwrap_or(true);
+                if self.lights.as_ref().is_some_and(|l| l.set_touchpad(on)) {
+                    self.controls.touchpad = Some(on);
+                    self.settings.set("touchpad", on as u8);
+                } else {
+                    self.say("Il controller non ha accettato il comando");
+                }
+            }
+            Id::ChargeLimit => {
+                if !self.lenovo.as_ref().is_some_and(|l| l.charge_limit().is_some_and(|on| l.set_charge_limit(!on))) {
+                    self.say("Il firmware non ha accettato il limite di ricarica");
+                }
+            }
+            Id::FullFan => {
+                if !self.lenovo.as_ref().is_some_and(|l| l.full_fan().is_some_and(|on| l.set_full_fan(!on))) {
+                    self.say("Il firmware non ha accettato la ventola");
+                }
+            }
+            Id::Library => self.effects.push(Effect::Library),
+            Id::Covers => {
+                let v = !self.settings.flag("covers", true);
+                self.settings.set("covers", v as u8);
+            }
             Id::Diag => {
                 let ok = std::env::current_exe().is_ok_and(|e| std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report()).is_ok());
                 self.say(if ok { "Salvata in goshell-diag.txt" } else { "Impossibile salvare la diagnostica" });
@@ -522,7 +587,7 @@ impl App {
                 self.save_quick(&q);
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
-            Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed => {}
+            Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
         }
     }
 
@@ -563,6 +628,14 @@ impl App {
         match id {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::Vibration => {
+                if self.lights.as_ref().is_some_and(|l| l.set_vibration(i)) {
+                    self.controls.vibration = Some(i);
+                    self.settings.set("vibration", i);
+                } else {
+                    self.say("Il controller non ha accettato la vibrazione");
+                }
+            }
             Id::PowerMode if !sys::set_power_mode(i) => self.say("Windows non ha accettato la modalità"),
             Id::LenovoMode if !self.lenovo.as_ref().is_some_and(|l| l.set_mode(i)) => self.say("Il firmware non ha accettato la modalità"),
             _ => {}
@@ -634,6 +707,7 @@ impl App {
             },
             Nav::PrevTab => return self.set_tab(self.tab + ui::TABS.len() - 1),
             Nav::NextTab => return self.set_tab(self.tab + 1),
+            Nav::Refresh => {}
             Nav::Edit => {
                 if self.tab == 0 {
                     let s = if self.sub == Sub::Customize { Sub::None } else { Sub::Customize };
