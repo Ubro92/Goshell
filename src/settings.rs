@@ -11,6 +11,10 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Settings { map: Default::default() }
+    }
     pub fn load() -> Self {
         let text = path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
         let map = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.trim().into(), v.trim().into())).collect();

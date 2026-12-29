@@ -10,8 +10,8 @@ Un solo eseguibile portable.
 
 | Azione | Comando |
 |---|---|
-| Apri / chiudi | `Ctrl+Alt+G`, Vista + Menu, icona di notifica |
-| Libreria giochi | `Ctrl+Alt+L`, prima voce di Rapide, menu dell'icona di notifica |
+| Apri / chiudi | Legion R, Vista + Menu, `Ctrl+Alt+G`, icona di notifica |
+| Libreria giochi | Legion L, `Ctrl+Alt+L`, prima voce di Rapide, menu dell'icona di notifica |
 | Cambia scheda | LB / RB, `Q` / `E` |
 | Muoviti e conferma | croce o levetta sinistra, A, frecce, Invio, tocco |
 | Indietro | B, `Esc` |
@@ -19,18 +19,19 @@ Un solo eseguibile portable.
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
-## Cosa fa la versione 0.4
+## Cosa fa la versione 0.5
 
 - **Rapide** (personalizzabile): libreria, CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
 - **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; TDP (SPL, SPPT, FPPT) entro i limiti del firmware; temperatura e ventola; ventola al massimo e ricarica fino all'80% se il firmware li espone.
 - **Schermo**: risoluzione e frequenza, con ripristino automatico dopo 15 secondi senza conferma.
-- **Controller**: vibrazione, touchpad, sospensione da inattivi, luci degli analogici.
+- **Controller**: mappatura di Y1, Y2, Y3, M2, M3; azioni di Legion L/R e combo con Legion L; prova dei tasti; RGB (con colori netti ed effetto "I miei" sui colori scelti); vibrazione, touchpad, sospensione.
+- **Batterie**: disegno della Legion Go con le cariche di console e due controller.
 - **Sistema**: avvio con Windows, copertine, disattivazione Game Bar, `DeviceForm`, diagnostica, aggiornamento.
 - **Libreria**: a tutto schermo, giochi di Steam, Epic, Xbox, GOG, Ubisoft, EA e Rockstar. Y nasconde, X aggiorna, LB/RB cambia store.
 
-Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller e luci.
-Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, mappatura e combo con i tasti Legion, OptiScaler.
-Il menu non blocca i comandi del controller verso il gioco.
+Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller, lettura dei tasti Legion e delle batterie, mappatura, effetto "I miei".
+Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, rimappatura di M1, profili per gioco, OptiScaler.
+Il menu non blocca i comandi del controller verso il gioco. L'effetto "I miei" è animato da Goshell (10 aggiornamenti al secondo), quindi si ferma se il programma è chiuso.
 
 ## Libreria e GameShelf
 

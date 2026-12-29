@@ -1,5 +1,7 @@
 //! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
+use crate::input;
+use crate::keys;
 use crate::lenovo::{self, Lenovo};
 use crate::lights::{self, Lights};
 use crate::settings::Settings;
@@ -31,6 +33,11 @@ pub enum Sub {
     /// Conferma del nuovo modo video: (larghezza, altezza, hz) precedenti e nuovi.
     Keep { old: (u32, u32, u32), new: (u32, u32, u32), until: Instant },
     Customize,
+    Map,
+    /// Scelta dell'azione di un tasto posteriore.
+    Back(usize),
+    /// Scelta dell'azione di un tasto Legion o di una combo.
+    Short(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -90,6 +97,10 @@ pub struct App {
     pub lights: Option<Lights>,
     pub light: lights::Config,
     pub controls: lights::Controls,
+    /// Colore puntato nella scelta di "I miei".
+    mine_cursor: usize,
+    /// Riga e scorrimento della mappatura, per ritrovarli dopo una scelta.
+    map_at: (usize, f32),
 }
 
 impl App {
@@ -111,6 +122,8 @@ impl App {
             lights: None,
             light: Default::default(),
             controls: Default::default(),
+            mine_cursor: 0,
+            map_at: (0, 0.0),
         }
     }
 
@@ -130,6 +143,9 @@ impl App {
             Sub::Hz => "Frequenza",
             Sub::Keep { .. } => "Schermo",
             Sub::Customize => "Personalizza Rapide",
+            Sub::Map => "Mappatura tasti",
+            Sub::Back(i) => lights::BACK[i].0,
+            Sub::Short(i) => keys::SHORTCUTS[i].1,
         }
     }
 
@@ -209,7 +225,10 @@ impl App {
                     });
                 }
             }
-            "batt" => out.push(Item::new(Id::None, Kind::Battery(sys::battery()), "")),
+            "batt" => {
+                let pads = input::state().unwrap_or_default();
+                out.push(Item::new(Id::None, Kind::Battery { console: sys::battery(), left: pads.left, right: pads.right }, ""));
+            }
             _ => {}
         }
     }
@@ -251,6 +270,19 @@ impl App {
                 v.push(Item::new(Id::Keep, Kind::Button(String::new()), "Mantieni"));
                 v.push(Item::new(Id::Revert, Kind::Button(String::new()), "Ripristina"));
             }
+            Sub::Map => self.mapping(&mut v),
+            Sub::Back(b) => {
+                let cur = self.back_action(b);
+                for (n, (name, _)) in lights::REMAP.iter().enumerate() {
+                    v.push(Item::new(Id::PickBack(n), Kind::Button(if cur == Some(n) { "✓".into() } else { String::new() }), *name));
+                }
+            }
+            Sub::Short(s) => {
+                let cur = keys::action(&self.settings, s);
+                for (n, a) in keys::ACTIONS.iter().enumerate() {
+                    v.push(Item::new(Id::PickShort(n), Kind::Button(if cur == a.0 { "✓".into() } else { String::new() }), a.1));
+                }
+            }
             Sub::None => match self.tab {
                 0 => {
                     v.push(Item::new(Id::Library, Kind::Button("›".into()), "Libreria giochi").icon(ic::GAMES));
@@ -271,7 +303,7 @@ impl App {
                 _ => {
                     v.push(Item::header("Goshell"));
                     v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart(&self.settings)), "Avvia con Windows").icon(ic::POWER));
-                    v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Scorciatoia da tastiera: Ctrl+Alt+G").icon(ic::GAMES));
+                    v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Legion L e R si regolano in Controller").icon(ic::GAMES));
                     v.push(Item::new(Id::Update, Kind::Button(format!("v{} ›", crate::update::CURRENT)), "Cerca aggiornamenti").icon(ic::SYNC));
                     v.push(Item::header("Libreria"));
                     v.push(Item::new(Id::Covers, Kind::Toggle(self.settings.flag("covers", true)), "Scarica le copertine").desc("Cerca i titoli mancanti sul negozio Steam").icon(ic::SYNC));
@@ -293,36 +325,79 @@ impl App {
 
     fn controller(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
+        v.push(Item::header("Tasti"));
+        v.push(Item::new(Id::Map, Kind::Button("›".into()), "Mappatura tasti").desc("Tasti posteriori, Legion L/R e combo").icon(ic::GAMES));
         let Some(l) = &self.lights else {
             v.push(Item::info("Controller non trovati", "Servono i controller Legion Go collegati"));
             return;
         };
+        v.push(Item::header("RGB"));
+        self.lighting(v);
         v.push(Item::header("Vibrazione e touchpad"));
         v.push(Item::new(Id::Vibration, Kind::Seg { options: lights::VIBRATION.to_vec(), sel: self.controls.vibration }, "Vibrazione").icon(ic::GAMES));
         v.push(Item::new(Id::Touchpad, Kind::Toggle(self.controls.touchpad.unwrap_or(true)), "Touchpad").icon(ic::FULLSCREEN));
-        if let Some(m) = self.controls.sleep {
+        if let Some(m) = self.controls.sleep.filter(|&m| m > 60) {
+            v.push(Item::new(Id::SleepSet, Kind::Button(format!("{m} ›")), "Sospensione da inattivi").desc("Valore fuori scala: premi per metterla a 15 min").icon(ic::POWER));
+        } else if let Some(m) = self.controls.sleep {
             v.push(Item::new(Id::PadSleep, Kind::Slider { v: m.clamp(1, 60), min: 1, max: 60, step: 1, unit: " min" }, "Sospensione da inattivi").icon(ic::POWER));
         }
-        v.push(Item::header("Luci degli analogici"));
-        self.lighting(v);
         v.push(Item::info(
             if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
             if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
         ));
     }
 
+    fn back_action(&self, b: usize) -> Option<usize> {
+        self.settings.get(&format!("back{b}")).and_then(|v| v.parse().ok()).filter(|&n: &usize| n < lights::REMAP.len())
+    }
+
+    fn mapping(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
+        let pads = input::state();
+        let pressed = pads.map_or(0, |p| p.buttons);
+        v.push(Item::new(Id::None, Kind::PadArt { back: false, pressed }, ""));
+        v.push(Item::new(Id::None, Kind::PadArt { back: true, pressed: 0 }, ""));
+        let names: Vec<&str> = input::NAMES.iter().filter(|n| pressed & n.0 != 0).map(|n| n.1).collect();
+        v.push(Item::info("Prova tasti", match pads {
+            None => "Nessun dato dai controller".into(),
+            Some(_) if names.is_empty() => "Premi un tasto: qui compare il suo nome".into(),
+            Some(_) => names.join(" + "),
+        }));
+        v.push(Item::header("Tasti posteriori"));
+        for (b, (name, ..)) in lights::BACK.iter().enumerate() {
+            let value = self.back_action(b).map_or("Non cambiata", |n| lights::REMAP[n].0);
+            v.push(Item::new(Id::Back(b), Kind::Button(format!("{value} ›")), *name));
+        }
+        v.push(Item::new(Id::ResetBack, Kind::Button(String::new()), "Azzera i tasti posteriori").icon(ic::SYNC));
+        v.push(Item::info("M1 non è rimappabile", "Il comando del controller non lo prevede"));
+        v.push(Item::header("Tasti Legion"));
+        let legion = self.settings.flag("legion", true);
+        v.push(Item::new(Id::Legion, Kind::Toggle(legion), "Gestiti da Goshell").desc("Spegnilo se usi ancora Legion Space"));
+        if legion {
+            for (n, s) in keys::SHORTCUTS.iter().enumerate() {
+                v.push(Item::new(Id::Short(n), Kind::Button(format!("{} ›", keys::label(keys::action(&self.settings, n)))), s.1));
+            }
+        }
+        v.push(Item::new(Id::FwSwap, Kind::Toggle(self.settings.flag("fwswap", false)), "Scambia Vista/Menu con Legion").desc("Scambio fatto dal firmware dei controller"));
+    }
+
     fn lighting(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
         let c = self.light;
-        v.push(Item::new(Id::LightOn, Kind::Toggle(c.on), "Luci").icon(ic::LIGHT));
+        v.push(Item::new(Id::LightOn, Kind::Toggle(c.on), "LED degli analogici").icon(ic::LIGHT));
         if !c.on {
             return;
         }
         v.push(Item::new(Id::LightFx, Kind::Seg { options: lights::EFFECTS.to_vec(), sel: Some(c.effect) }, "Effetto").icon(ic::SYNC));
+        if c.effect == lights::CYCLE {
+            v.push(Item::new(Id::LightMine, Kind::Mine { colors: &lights::PALETTE, mask: c.mine, cursor: self.mine_cursor }, "Colori da alternare").icon(ic::EDIT));
+        }
         // Cromia e Arcobaleno scorrono i colori da soli
         if c.effect < 2 {
             v.push(Item::new(Id::LightAccent, Kind::Toggle(c.accent), "Segui il colore di Windows").icon(ic::DESKTOP));
-            if !c.accent {
+            if c.accent {
+                v.push(Item::new(Id::LightVivid, Kind::Toggle(c.vivid), "Colori più netti").desc("L'accent a piena saturazione").icon(ic::SUN));
+            } else {
                 v.push(Item::new(Id::LightColor, Kind::Swatches { colors: &lights::PALETTE, sel: c.color }, "Colore").icon(ic::EDIT));
             }
         }
@@ -405,7 +480,7 @@ impl App {
     pub fn refresh(&mut self) {
         self.items = self.build();
         let count: usize = self.items.iter().map(|i| match &i.kind {
-            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery(_) => 0,
+            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
             _ => 1,
         }).sum();
@@ -588,7 +663,74 @@ impl App {
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
             Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
+            Id::SleepSet => self.set_slider(Id::PadSleep, 15),
+            Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
+            Id::LightMine => {
+                let i = self.mine_cursor;
+                self.pick_segment(Id::LightMine, i);
+            }
+            Id::Map => {
+                self.map_at = (0, 0.0);
+                self.set_sub(Sub::Map);
+            }
+            Id::Back(b) => {
+                self.map_at = (self.focus, self.scroll);
+                self.set_sub(Sub::Back(b));
+            }
+            Id::Short(n) => {
+                self.map_at = (self.focus, self.scroll);
+                self.set_sub(Sub::Short(n));
+            }
+            Id::PickBack(n) => {
+                if let Sub::Back(b) = self.sub {
+                    if self.remap(b, n) {
+                        self.settings.set(&format!("back{b}"), n);
+                        self.to_map();
+                    }
+                }
+            }
+            Id::PickShort(n) => {
+                if let Sub::Short(s) = self.sub {
+                    self.settings.set(keys::SHORTCUTS[s].0, keys::ACTIONS[n].2);
+                    self.to_map();
+                }
+            }
+            Id::ResetBack => {
+                if (0..lights::BACK.len()).all(|b| self.remap(b, 0)) {
+                    for b in 0..lights::BACK.len() {
+                        self.settings.remove(&format!("back{b}"));
+                    }
+                    self.say("Tasti posteriori senza assegnazione");
+                }
+            }
+            Id::Legion => {
+                let v = !self.settings.flag("legion", true);
+                self.settings.set("legion", v as u8);
+            }
+            Id::FwSwap => {
+                self.open_lights();
+                let on = !self.settings.flag("fwswap", false);
+                if self.lights.as_ref().is_some_and(|l| l.swap_legion(on)) {
+                    self.settings.set("fwswap", on as u8);
+                } else {
+                    self.say("Il controller non ha accettato lo scambio");
+                }
+            }
         }
+    }
+
+    fn to_map(&mut self) {
+        self.set_sub(Sub::Map);
+        (self.focus, self.scroll) = self.map_at;
+    }
+
+    fn remap(&mut self, b: usize, n: usize) -> bool {
+        self.open_lights();
+        let ok = self.lights.as_ref().is_some_and(|l| l.remap(b, n));
+        if !ok {
+            self.say("Il controller non ha accettato la mappatura");
+        }
+        ok
     }
 
     fn adjust(&mut self, dir: i32) {
@@ -604,6 +746,9 @@ impl App {
                 let n = options.len() as i32;
                 let i = sel.map_or(0, |s| (s as i32 + dir).clamp(0, n - 1)) as usize;
                 self.pick_segment(id, i);
+            }
+            Kind::Mine { colors, cursor, .. } => {
+                self.mine_cursor = (*cursor as i32 + dir).clamp(0, colors.len() as i32 - 1) as usize;
             }
             Kind::Swatches { colors, sel } => {
                 let i = (*sel as i32 + dir).clamp(0, colors.len() as i32 - 1) as usize;
@@ -628,6 +773,15 @@ impl App {
         match id {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::LightMine => {
+                self.mine_cursor = i;
+                // almeno un colore resta sempre scelto
+                self.set_light(|c| {
+                    if c.mine ^ 1 << i != 0 {
+                        c.mine ^= 1 << i;
+                    }
+                });
+            }
             Id::Vibration => {
                 if self.lights.as_ref().is_some_and(|l| l.set_vibration(i)) {
                     self.controls.vibration = Some(i);
@@ -703,6 +857,7 @@ impl App {
             Nav::Back => match self.sub {
                 Sub::None => self.effects.push(Effect::Hide),
                 Sub::Keep { .. } => self.cancel_keep(),
+                Sub::Back(_) | Sub::Short(_) => self.to_map(),
                 _ => self.set_sub(Sub::None),
             },
             Nav::PrevTab => return self.set_tab(self.tab + ui::TABS.len() - 1),
@@ -736,7 +891,7 @@ impl App {
                 }
             }
             Part::Body => {
-                if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. }) {
+                if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } | Kind::Mine { .. }) {
                     self.ok();
                 }
             }

@@ -190,6 +190,34 @@ impl Canvas {
         }
     }
 
+    pub fn disc(&self, x: f32, y: f32, radius: f32, c: Color) {
+        self.fill(Rect::new(x - radius, y - radius, 2.0 * radius, 2.0 * radius), radius, c);
+    }
+    pub fn ring(&self, x: f32, y: f32, radius: f32, c: Color, width: f32) {
+        self.stroke(Rect::new(x - radius, y - radius, 2.0 * radius, 2.0 * radius), radius, c, width);
+    }
+
+    /// Tracciato SVG con origine in (x, y) e scala `k`: pieno, oppure a contorno spesso `stroke` DIP.
+    pub fn path(&mut self, d: &'static str, x: f32, y: f32, k: f32, c: Color, stroke: Option<f32>) {
+        let key = d.as_ptr() as usize;
+        if !self.icons.contains_key(&key) {
+            let g = crate::svg::geometry(&self.factory, d).into_iter().collect();
+            self.icons.insert(key, g);
+        }
+        let m = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y };
+        unsafe {
+            self.brush.SetColor(&c.f());
+            self.rt.SetTransform(&m);
+            for g in &self.icons[&key] {
+                match stroke {
+                    Some(w) => self.rt.DrawGeometry(g, &self.brush, w / k, None),
+                    None => self.rt.FillGeometry(g, &self.brush, None),
+                }
+            }
+            self.rt.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
     /// Icona 20x20 scalata a `size`, con angolo in alto a sinistra in (x, y).
     pub fn icon(&mut self, paths: &'static [&'static str], x: f32, y: f32, size: f32, c: Color) {
         let key = paths.as_ptr() as usize;

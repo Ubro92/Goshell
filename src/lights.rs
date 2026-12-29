@@ -31,10 +31,21 @@ const MODE_CUSTOM: u8 = 2;
 /// Profilo usato da Goshell (1–3); il suo blocco dati ha indice `profilo + 3`.
 const PROFILE: u8 = 3;
 
-pub const EFFECTS: [&str; 4] = ["Fisso", "Respiro", "Cromia", "Arcobaleno"];
+pub const EFFECTS: [&str; 5] = ["Fisso", "Respiro", "Cromia", "Arcobaleno", "I miei"];
+/// Effetto animato da Goshell: scorre i colori scelti dall'utente.
+pub const CYCLE: usize = 4;
+/// Tasti posteriori rimappabili: (nome, controller, codice). M1 non è supportato dal comando.
+pub const BACK: [(&str, u8, u8); 5] = [("Y1", 3, 0x1c), ("Y2", 3, 0x1d), ("Y3", 4, 0x1e), ("M2", 4, 0x21), ("M3", 4, 0x22)];
+/// Azioni che il controller sa assegnare a un tasto posteriore.
+pub const REMAP: [(&str, u8); 25] = [
+    ("Nessuna", 0x00), ("A", 0x12), ("B", 0x13), ("X", 0x14), ("Y", 0x15), ("LB", 0x16), ("LT", 0x17), ("RB", 0x18), ("RT", 0x19),
+    ("Vista", 0x23), ("Menu", 0x24), ("Clic L3", 0x03), ("Clic R3", 0x08), ("Croce su", 0x0d), ("Croce giù", 0x0e),
+    ("Croce sinistra", 0x0f), ("Croce destra", 0x10), ("Levetta S su", 0x04), ("Levetta S giù", 0x05), ("Levetta S sinistra", 0x06),
+    ("Levetta S destra", 0x07), ("Levetta D su", 0x09), ("Levetta D giù", 0x0a), ("Levetta D sinistra", 0x0b), ("Levetta D destra", 0x0c),
+];
 pub const VIBRATION: [&str; 4] = ["Spenta", "Bassa", "Media", "Alta"];
-pub const PALETTE: [(u8, u8, u8); 8] =
-    [(255, 0, 0), (255, 90, 0), (255, 200, 0), (0, 255, 40), (0, 220, 255), (0, 60, 255), (160, 0, 255), (255, 255, 255)];
+pub const PALETTE: [(u8, u8, u8); 10] =
+    [(255, 0, 0), (255, 90, 0), (255, 200, 0), (0, 255, 40), (0, 220, 255), (0, 60, 255), (160, 0, 255), (255, 255, 255), (255, 0, 120), (120, 255, 0)];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Config {
@@ -45,11 +56,15 @@ pub struct Config {
     pub color: usize,
     pub brightness: u32,
     pub speed: u32,
+    /// Accent portato a piena saturazione, per evitare le tonalità pastello.
+    pub vivid: bool,
+    /// Colori dell'effetto "I miei": un bit per voce di `PALETTE`.
+    pub mine: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { on: true, effect: 0, accent: true, color: 5, brightness: 60, speed: 50 }
+        Config { on: true, effect: 0, accent: true, color: 5, brightness: 60, speed: 50, vivid: true, mine: 0b100100001 }
     }
 }
 
@@ -63,8 +78,11 @@ impl Config {
     }
     fn parse(t: &str) -> Option<Config> {
         let v: Vec<u32> = t.split(',').map(|p| p.parse().ok()).collect::<Option<_>>()?;
-        let [on, effect, accent, color, brightness, speed] = v[..] else { return None };
+        let [on, effect, accent, color, brightness, speed] = *v.get(..6)? else { return None };
+        let d = Config::default();
         Some(Config {
+            vivid: v.get(6).map_or(d.vivid, |&x| x != 0),
+            mine: v.get(7).copied().unwrap_or(d.mine),
             on: on != 0,
             effect: (effect as usize).min(EFFECTS.len() - 1),
             accent: accent != 0,
@@ -74,18 +92,51 @@ impl Config {
         })
     }
     fn text(&self) -> String {
-        format!("{},{},{},{},{},{}", self.on as u8, self.effect, self.accent as u8, self.color, self.brightness, self.speed)
+        format!("{},{},{},{},{},{},{},{}", self.on as u8, self.effect, self.accent as u8, self.color, self.brightness, self.speed, self.vivid as u8, self.mine)
     }
     pub fn save(&self, s: &mut Settings) {
         s.set("light", self.text());
     }
     pub fn rgb(&self) -> (u8, u8, u8) {
-        if self.accent {
-            sys::accent_base()
-        } else {
+        if !self.accent {
             PALETTE[self.color]
+        } else if self.vivid {
+            vivid(sys::accent_base())
+        } else {
+            sys::accent_base()
         }
     }
+
+    pub fn animated(&self) -> bool {
+        self.on && self.effect == CYCLE
+    }
+
+    /// Colore di "I miei" dopo `t` secondi: sfuma da un colore scelto al successivo.
+    pub fn cycle(&self, t: f32) -> (u8, u8, u8) {
+        let list: Vec<(u8, u8, u8)> = (0..PALETTE.len()).filter(|i| self.mine & 1 << i != 0).map(|i| PALETTE[i]).collect();
+        match list.len() {
+            0 => self.rgb(),
+            n => {
+                // da 8 s (lento) a 0,6 s (veloce) per passaggio
+                let step = 8.0 - 7.4 * self.speed as f32 / 100.0;
+                let pos = (t / step).rem_euclid(n as f32);
+                let (i, k) = (pos as usize % n, pos.fract());
+                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+                let (a, b) = (list[i], list[(i + 1) % n]);
+                (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+            }
+        }
+    }
+}
+
+/// Stessa tinta, saturazione e luminosità al massimo. I grigi restano bianchi.
+pub fn vivid((r, g, b): (u8, u8, u8)) -> (u8, u8, u8) {
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    if max - min < 8 {
+        return (255, 255, 255);
+    }
+    let f = |v: u8| ((v - min) as u32 * 255 / (max - min) as u32) as u8;
+    (f(r), f(g), f(b))
 }
 
 /// Impostazioni dei controller; `None` = il controller non permette di saperlo.
@@ -201,8 +252,38 @@ impl Lights {
         self.confirmed && SIDES.iter().all(|&s| request_to(&self.dev, s, SET_FEATURE, FEATURE_SLEEP, &[m]).is_some_and(|d| d[0] == 0))
     }
 
+    /// Un fotogramma di "I miei": si cambia solo il colore, senza attendere risposta.
+    pub fn frame(&self, c: &Config, (r, g, b): (u8, u8, u8)) -> bool {
+        if self.confirmed {
+            let send = |index: u8, data: &[u8]| {
+                let mut p = vec![0x05, 0x00, SET_RGB, index, ALL];
+                p.extend_from_slice(data);
+                p.resize(hid::REPORT, 0);
+                self.dev.write(&p, 0)
+            };
+            self.dev.flush();
+            send(PROFILE + 3, &[0, r, g, b, c.brightness as u8, 0]) && send(PROFILE_SEL, &[PROFILE])
+        } else {
+            let fixed = Config { effect: 0, ..*c };
+            classic(&fixed, (r, g, b)).iter().all(|p| self.dev.write(p, 0xCD))
+        }
+    }
+
+    /// Assegna un'azione a un tasto posteriore (indici di `BACK` e `REMAP`).
+    pub fn remap(&self, button: usize, action: usize) -> bool {
+        let (_, side, code) = BACK[button];
+        self.dev.write(&[0x05, 0x07, 0x6c, 0x02, side, code, REMAP[action].1, 0x01], 0xCD)
+    }
+
+    /// Il firmware scambia Vista/Menu con Legion L/R (come `controller_legion_swap` di hhd).
+    pub fn swap_legion(&self, on: bool) -> bool {
+        self.dev.write(&[0x05, 0x06, 0x69, 0x04, 0x01, if on { 0x02 } else { 0x01 }, 0x01], 0xCD)
+    }
+
     /// Falso se un comando non è partito o il controller lo ha rifiutato.
     pub fn apply(&self, c: &Config) -> bool {
+        // "I miei" parte come colore fisso, poi i fotogrammi lo cambiano
+        let c = if c.effect == CYCLE { &Config { effect: 0, ..*c } } else { c };
         let (r, g, b) = c.rgb();
         if self.confirmed {
             let ok = |command, index, data: &[u8]| request(&self.dev, command, index, data).is_some_and(|d| d[0] == 0);
@@ -263,6 +344,13 @@ pub fn report() -> String {
             s += &format!("{:?}\r\n", l.controls());
         }
     }
+    // un rapporto di ingresso per collezione, per controllare tasti e cariche
+    for i in list.iter().filter(|i| i.usage_page == USAGE_PAGE && i.input_len >= 24) {
+        if let Some(r) = Dev::open(i).and_then(|d| d.read(300)) {
+            let hex: Vec<String> = r.iter().take(32).map(|b| format!("{b:02X}")).collect();
+            s += &format!("Ingresso {:04X}: {}\r\n", i.pid, hex.join(" "));
+        }
+    }
     s
 }
 
@@ -272,15 +360,17 @@ mod tests {
 
     #[test]
     fn config_round_trip_and_clamp() {
-        let c = Config { on: false, effect: 2, accent: false, color: 7, brightness: 35, speed: 90 };
+        let c = Config { on: false, effect: 2, accent: false, color: 7, brightness: 35, speed: 90, vivid: false, mine: 5 };
         assert_eq!(Config::parse(&c.text()), Some(c));
-        assert_eq!(Config::parse("1,9,1,99,500,500").map(|c| (c.effect, c.color, c.brightness, c.speed)), Some((3, 7, 100, 100)));
+        assert_eq!(Config::parse("1,9,1,99,500,500").map(|c| (c.effect, c.color, c.brightness, c.speed)), Some((4, 9, 100, 100)));
+        assert_eq!(vivid((96, 165, 250)).2, 255);
+        assert_eq!(vivid((96, 165, 250)).0, 0);
         assert_eq!(Config::parse("1,0"), None);
     }
 
     #[test]
     fn classic_packets_match_reference() {
-        let c = Config { on: true, effect: 0, accent: false, color: 0, brightness: 100, speed: 100 };
+        let c = Config { on: true, effect: 0, accent: false, color: 0, brightness: 100, speed: 100, ..Default::default() };
         let p = classic(&c, (255, 0, 0));
         assert_eq!(p.len(), 6);
         assert_eq!(p[0], [0x05, 0x0C, 0x72, 0x01, 0x03, 1, 255, 0, 0, 63, 0, 3, 1]);

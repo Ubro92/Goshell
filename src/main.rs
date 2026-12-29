@@ -5,6 +5,8 @@ mod app;
 mod draw;
 mod hid;
 mod icons;
+mod input;
+mod keys;
 mod lenovo;
 mod library;
 mod lights;
@@ -22,6 +24,7 @@ use library::view as shelf;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -38,6 +41,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_UPDATE: u32 = WM_APP + 2;
 const WM_SHOWDRAWER: u32 = WM_APP + 3;
 const WM_FOCUSLOST: u32 = WM_APP + 4;
+const WM_PADKEYS: u32 = WM_APP + 5;
+const TIMER_ANIM: usize = 5;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
@@ -65,10 +70,20 @@ thread_local! {
     static DRAWER: RefCell<Option<Drawer>> = const { RefCell::new(None) };
     static PAD: RefCell<pad::Pad> = RefCell::new(Default::default());
     static TOUCH: Cell<Option<Touch>> = const { Cell::new(None) };
+    static LEGION: RefCell<keys::Keys> = RefCell::new(Default::default());
+    static TOGGLED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static ANIM: RefCell<Option<Anim>> = const { RefCell::new(None) };
     static KEYS: RefCell<Vec<VIRTUAL_KEY>> = const { RefCell::new(Vec::new()) };
     static MAIN: Cell<HWND> = Cell::new(HWND::default());
     static PREVIOUS: Cell<HWND> = Cell::new(HWND::default());
     static MUTEX: Cell<HANDLE> = Cell::new(HANDLE::default());
+}
+
+/// Effetto "I miei" in corso.
+struct Anim {
+    lights: lights::Lights,
+    config: lights::Config,
+    start: Instant,
 }
 
 /// Modifica lo stato, poi esegue gli effetti richiesti.
@@ -323,24 +338,124 @@ fn tray_menu(hwnd: HWND) {
 /// Riapplica le luci scelte in Goshell; non tocca nulla se non sono mai state impostate.
 fn apply_lights() {
     let mut ok = true;
+    let mut config = None;
     with_app(|a| {
         if !lights::Config::managed(&a.settings) {
             return;
         }
         let c = lights::Config::load(&a.settings);
+        config = Some(c);
         // a tendina chiusa il dispositivo si apre solo per il tempo necessario
         let temporary = if a.lights.is_none() { lights::Lights::open() } else { None };
         if let Some(l) = a.lights.as_ref().or(temporary.as_ref()) {
             ok = l.apply(&c);
         }
     });
+    animate(config.filter(lights::Config::animated));
     if !ok && drawer_hwnd().is_some() {
         with_app(|a| a.say("Il controller non ha accettato le luci"));
     }
 }
 
+/// Avvia, aggiorna o ferma l'effetto "I miei".
+fn animate(config: Option<lights::Config>) {
+    let running = ANIM.with(|x| {
+        let mut x = x.borrow_mut();
+        let Some(config) = config else {
+            *x = None;
+            return false;
+        };
+        match x.as_mut() {
+            Some(a) => a.config = config,
+            None => *x = lights::Lights::open().map(|lights| Anim { lights, config, start: Instant::now() }),
+        }
+        x.is_some()
+    });
+    unsafe {
+        if running {
+            SetTimer(MAIN.get(), TIMER_ANIM, 100, None);
+        } else {
+            let _ = KillTimer(MAIN.get(), TIMER_ANIM);
+        }
+    }
+}
+
+fn animation_frame() {
+    let ok = ANIM.with(|x| {
+        x.borrow().as_ref().is_none_or(|a| a.lights.frame(&a.config, a.config.cycle(a.start.elapsed().as_secs_f32())))
+    });
+    // controller scollegato o sospeso: si riapre fra qualche secondo
+    if !ok {
+        animate(None);
+        unsafe {
+            SetTimer(MAIN.get(), TIMER_LIGHTS, 3000, None);
+        }
+    }
+}
+
+// ---------- tasti dei controller ----------
+/// Evita che HID e XInput, leggendo la stessa pressione, la contino due volte.
+fn toggle_drawer() {
+    if TOGGLED.get().is_some_and(|t| t.elapsed() < Duration::from_millis(450)) {
+        return;
+    }
+    TOGGLED.set(Some(Instant::now()));
+    if drawer_hwnd().is_some() {
+        hide();
+    } else {
+        show();
+    }
+}
+
+fn shortcut(a: keys::Action) {
+    use keys::Action as K;
+    let chord: &[VIRTUAL_KEY] = match a {
+        K::None => return,
+        K::Menu => return toggle_drawer(),
+        K::Library => {
+            return if shelf::window().is_some() { shelf::close(true) } else { open_library() };
+        }
+        K::Thermal => return next_thermal_mode(),
+        K::Keyboard => &[VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)],
+        K::Screenshot => &[VK_LWIN, VK_SNAPSHOT],
+        K::Capture => &[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)],
+        K::Tasks => &[VK_CONTROL, VK_SHIFT, VK_ESCAPE],
+        K::AltTab => &[VK_MENU, VK_TAB],
+        K::Desktop => &[VK_LWIN, VIRTUAL_KEY(b'D' as u16)],
+    };
+    run(Effect::KeysAfterClose(chord.to_vec()));
+}
+
+fn next_thermal_mode() {
+    let Some(l) = lenovo::Lenovo::open() else {
+        balloon("Per cambiare modalità termica serve il Controllo TDP attivo");
+        return;
+    };
+    let next = l.mode().map_or(0, |m| (m + 1) % lenovo::MODES.len());
+    if l.set_mode(next) {
+        balloon(&format!("Modalità termica: {}", lenovo::MODES[next].0));
+    }
+}
+
+fn pad_keys(old: u32, new: u32) {
+    let (mut legion, mut combo) = (true, true);
+    let mut actions = vec![];
+    with_app(|a| {
+        legion = a.settings.flag("legion", true);
+        combo = a.settings.flag("combo", true);
+        actions = LEGION.with(|k| k.borrow_mut().update(&a.settings, old, new, legion, combo, Instant::now()));
+        // la prova dei tasti si aggiorna mentre si preme
+        if a.open && matches!(a.sub, app::Sub::Map) {
+            a.refresh();
+        }
+    });
+    for a in actions {
+        shortcut(a);
+    }
+}
+
 // ---------- tendina ----------
-/// Riquadro in pixel: a destra dell'area di lavoro, con 10 DIP di margine.
+/// Riquadro in pixel: tutta l'altezza, a filo del bordo destro.
 fn placement() -> (i32, i32, i32, i32) {
     unsafe {
         let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
@@ -349,10 +464,9 @@ fn placement() -> (i32, i32, i32, i32) {
         let (mut dx, mut dy) = (96u32, 96u32);
         let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let k = dx as f32 / 96.0;
-        let r = info.rcWork;
-        let margin = (10.0 * k) as i32;
-        let w = ((WIDTH * k) as i32).min(r.right - r.left - 2 * margin);
-        (r.right - w - margin, r.top + margin, w, r.bottom - r.top - 2 * margin)
+        let r = info.rcMonitor;
+        let w = ((WIDTH * k) as i32).min(r.right - r.left);
+        (r.right - w, r.top, w, r.bottom - r.top)
     }
 }
 
@@ -369,7 +483,7 @@ fn show() {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("GoshellDrawer"), w!("Goshell"), WS_POPUP,
             x, y, width, height, None, None, instance, None) else { return };
-        let round = DWMWCP_ROUND;
+        let round = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
         let light = sys::light_theme();
         let dark = BOOL(!light as i32);
@@ -595,11 +709,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
                 let ev = PAD.with(|p| p.borrow_mut().poll(open));
                 if ev.combo && combo_on {
-                    if drawer.is_some() {
-                        hide();
-                    } else {
-                        show();
-                    }
+                    toggle_drawer();
                 }
                 for n in ev.nav {
                     let front = GetForegroundWindow();
@@ -611,6 +721,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 }
             }
             TIMER_TICK => with_app(|a| a.tick()),
+            TIMER_ANIM => animation_frame(),
             TIMER_LIGHTS => {
                 let _ = KillTimer(hwnd, TIMER_LIGHTS);
                 apply_lights();
@@ -636,6 +747,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_SHOWDRAWER => show(),
+        WM_PADKEYS => pad_keys(lp.0 as u32, wp.0 as u32),
         WM_FOCUSLOST => focus_lost(),
         shelf::WM_GAMES => shelf::games_found(lp.0),
         shelf::WM_COVERS => shelf::covers_arrived(),
@@ -748,6 +860,7 @@ fn main() {
         shelf::register();
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_LIGHTS, 3000, None);
+        input::start(main, WM_PADKEYS);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
         if has("--library") {
             open_library();

@@ -46,6 +46,17 @@ pub enum Id {
     FullFan,
     Library,
     Covers,
+    LightVivid,
+    SleepSet,
+    LightMine,
+    Map,
+    Back(usize),
+    PickBack(usize),
+    ResetBack,
+    FwSwap,
+    Legion,
+    Short(usize),
+    PickShort(usize),
 }
 
 pub enum Kind {
@@ -58,7 +69,11 @@ pub enum Kind {
     Info,
     Stats(Vec<(String, &'static str)>),
     Tiles(Vec<(Id, Icon, &'static str)>),
-    Battery(Option<(u32, bool)>),
+    Battery { console: Option<(u32, bool)>, left: Option<u8>, right: Option<u8> },
+    /// Disegno della Legion Go (fronte o retro); i tasti premuti si accendono.
+    PadArt { back: bool, pressed: u32 },
+    /// Scelta di più colori: `mask` i presi, `cursor` quello puntato dai tasti.
+    Mine { colors: &'static [(u8, u8, u8)], mask: u32, cursor: usize },
     Swatches { colors: &'static [(u8, u8, u8)], sel: usize },
 }
 
@@ -91,17 +106,18 @@ impl Item {
     fn height(&self) -> f32 {
         match self.kind {
             Kind::Header => 32.0,
-            Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } => 76.0,
+            Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } | Kind::Mine { .. } => 76.0,
+            Kind::PadArt { .. } => 214.0,
             Kind::Stats(_) => 58.0,
             Kind::Tiles(_) => 68.0,
-            Kind::Battery(_) => 118.0,
+            Kind::Battery { .. } => 138.0,
             _ if !self.desc.is_empty() => 56.0,
             _ => 48.0,
         }
     }
     fn focusable(&self) -> usize {
         match &self.kind {
-            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery(_) => 0,
+            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
             _ => 1,
         }
@@ -253,9 +269,13 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                     hit(&mut out, c, first + i, Part::Body);
                 }
             }
-            Kind::Battery(b) => {
+            Kind::Battery { console: b, left, right } => {
                 cv.fill(r, 6.0, t.card);
-                console(cv, t, r, *b);
+                console(cv, t, r, *b, *left, *right);
+            }
+            Kind::PadArt { back, pressed } => {
+                cv.fill(r, 6.0, t.card);
+                pad_art(cv, t, r, *back, *pressed);
             }
             Kind::Info => {
                 cv.fill(r, 6.0, t.card);
@@ -264,7 +284,7 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
             }
             _ => {
                 cv.fill(r, 6.0, t.card);
-                let tall = matches!(it.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. });
+                let tall = matches!(it.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } | Kind::Mine { .. });
                 let line = if tall { Rect::new(x, r.y + 4.0, w, 36.0) } else { r };
                 let mut tx = x + 12.0;
                 if let Some(i) = it.icon {
@@ -329,6 +349,23 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                             hit(&mut out, c, first, Part::Seg(i));
                         }
                     }
+                    Kind::Mine { colors, mask, cursor } => {
+                        let ow = (w - 20.0) / colors.len() as f32;
+                        for (i, &(r_, g_, b_)) in colors.iter().enumerate() {
+                            let c = Rect::new(x + 10.0 + i as f32 * ow, r.y + 40.0, ow, 28.0);
+                            let (mx, my) = (c.x + ow / 2.0, c.y + 14.0);
+                            if mask & 1 << i != 0 {
+                                cv.disc(mx, my, 12.0, Color::rgb(r_, g_, b_));
+                                cv.ring(mx, my, 15.0, t.tx, 2.0);
+                            } else {
+                                cv.disc(mx, my, 7.0, Color::rgb(r_, g_, b_));
+                            }
+                            if focused && *cursor == i {
+                                cv.fill(Rect::new(mx - 6.0, c.y + 31.0, 12.0, 3.0), 1.5, t.ac);
+                            }
+                            hit(&mut out, c, first, Part::Seg(i));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -355,37 +392,89 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
     out
 }
 
-/// Legion Go vista di fronte, controller staccati. Le cariche dei controller
-/// richiedono il protocollo HID, non ancora implementato.
-fn console(cv: &mut Canvas, t: &Theme, r: Rect, battery: Option<(u32, bool)>) {
-    let cx = r.x + r.w / 2.0;
-    let y = r.y + 10.0;
-    let body = Rect::new(cx - 55.0, y, 110.0, 68.0);
-    cv.stroke(body, 3.0, t.mut_, 1.3);
-    cv.fill(Rect::new(body.x + 5.0, body.y + 5.0, 100.0, 58.0), 3.0, t.ctl);
-    let left = Rect::new(body.x - 32.0, y, 24.0, 68.0);
-    let right = Rect::new(body.x + body.w + 8.0, y, 24.0, 68.0);
-    for side in [left, right] {
-        cv.stroke(side, 10.0, t.mut_, 1.3);
+// Tracciati ripresi dal banco prova (vista 170x92, controller staccati).
+const L_PAD: &str = "M22.5 .8C13 1 6 1.8 3.2 3.4C1.2 4.8 .8 7 .8 10V54C.8 58 2.5 60.5 6 62L22.5 68Z";
+const R_PAD: &str = "M135 .8C145 1 151.5 1.8 154.5 3.6C156.6 5 157.2 7.5 157.2 10.5V53C157.2 57.5 155.5 60.5 151.5 62.5L135 68Z";
+const DPAD: &str = "M13 23.5h3v3h3v3h-3v3h-3v-3h-3v-3h3z";
+
+/// Legion Go di fronte con i controller staccati e le tre cariche sotto.
+fn console(cv: &mut Canvas, t: &Theme, r: Rect, battery: Option<(u32, bool)>, left: Option<u8>, right: Option<u8>) {
+    const K: f32 = 1.35;
+    // vista del banco: viewBox -6 0 170 92
+    let (ox, oy) = (r.x + (r.w - 170.0 * K) / 2.0 + 6.0 * K, r.y + 8.0);
+    let q = |x: f32, y: f32, w: f32, h: f32| Rect::new(ox + x * K, oy + y * K, w * K, h * K);
+    let line = Color(t.tx.0, t.tx.1, t.tx.2, 150);
+    let ink = Color(t.tx.0, t.tx.1, t.tx.2, 120);
+    let (lx, rx) = (ox - 5.0 * K, ox + 5.0 * K);
+    cv.path(L_PAD, lx, oy, K, line, Some(1.4));
+    cv.path(R_PAD, rx, oy, K, line, Some(1.4));
+    cv.stroke(q(24.0, 0.8, 109.5, 67.2), 2.0, line, 1.4);
+    cv.fill(q(28.0, 4.0, 101.5, 60.0), 4.0, Color(0, 0, 0, 60));
+    // sinistro: levetta, tastino, croce, due tasti
+    cv.ring(lx + 8.5 * K, oy + 15.0 * K, 4.5 * K, line, 1.4);
+    cv.path("M15.5 5.5l3.5 3.5", lx, oy, K, ink, Some(2.4));
+    cv.path(DPAD, lx, oy, K, ink, None);
+    for y in [43.0, 50.0] {
+        cv.fill(q(6.5, y, 6.0, 2.4), 1.2 * K, ink);
     }
-    let dot = |cv: &mut Canvas, x: f32, y: f32, d: f32| cv.fill(Rect::new(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, t.mut_);
-    // sinistro: levetta, croce, tastini
-    cv.stroke(Rect::new(left.x + 7.0, y + 9.0, 10.0, 10.0), 5.0, t.mut_, 1.3);
-    cv.fill(Rect::new(left.x + 10.5, y + 27.0, 3.0, 11.0), 0.5, t.mut_);
-    cv.fill(Rect::new(left.x + 6.5, y + 31.0, 11.0, 3.0), 0.5, t.mut_);
-    cv.fill(Rect::new(left.x + 9.0, y + 47.0, 6.0, 2.4), 1.2, t.mut_);
-    cv.fill(Rect::new(left.x + 9.0, y + 54.0, 6.0, 2.4), 1.2, t.mut_);
-    // destro: ABXY, levetta, touchpad
-    let (ax, ay) = (right.x + 12.0, y + 15.0);
-    for (dx, dy) in [(0.0, -5.0), (0.0, 5.0), (-5.0, 0.0), (5.0, 0.0)] {
-        dot(cv, ax + dx, ay + dy, 3.6);
+    // destro: tastino, ABXY, levetta, touchpad
+    cv.path("M138.5 8.5l3.5-3.5", rx, oy, K, ink, Some(2.4));
+    for (x, y) in [(148.5, 11.0), (144.5, 15.0), (152.5, 15.0), (148.5, 19.0)] {
+        cv.disc(rx + x * K, oy + y * K, 1.6 * K, ink);
     }
-    cv.stroke(Rect::new(right.x + 6.0, y + 26.0, 10.0, 10.0), 5.0, t.mut_, 1.3);
-    cv.stroke(Rect::new(right.x + 5.0, y + 42.0, 14.0, 14.0), 2.0, t.mut_, 1.3);
-    let text = match battery {
-        Some((p, true)) => format!("{p}% · in carica"),
+    cv.ring(rx + 142.0 * K, oy + 29.0 * K, 4.5 * K, line, 1.4);
+    cv.stroke(Rect::new(rx + 137.0 * K, oy + 38.5 * K, 15.5 * K, 14.0 * K), 1.5, line, 1.4);
+    let pct = |v: Option<u8>| v.map_or("—".into(), |v| format!("{v}%"));
+    let mid = match battery {
+        Some((p, true)) => format!("{p}% ⚡"),
         Some((p, false)) => format!("{p}%"),
-        None => "Batteria non rilevata".into(),
+        None => "—".into(),
     };
-    cv.text(&text, Rect::new(r.x, y + 76.0, r.w, 24.0), 12.5, true, Align::Center, t.tx);
+    for (x, text) in [(6.0, pct(left)), (78.7, mid), (152.0, pct(right))] {
+        cv.text(&text, Rect::new(ox + x * K - 35.0, oy + 75.0 * K, 70.0, 18.0), 13.0, true, Align::Center, t.tx);
+    }
+}
+
+const FRONT_L: &str = "M104 3L46 15Q10 24 7 62V262Q10 292 34 302L104 328Z";
+const FRONT_R: &str = "M616 3L674 15Q710 24 713 62V262Q710 292 686 302L616 328Z";
+const CROSS: &str = "M50 122h20v18h18v20h-18v18h-20v-18h-18v-20h18z";
+
+/// Fronte o retro in grande, con i nomi dei tasti (vista del banco: -30 -14 780 350).
+fn pad_art(cv: &mut Canvas, t: &Theme, r: Rect, back: bool, pressed: u32) {
+    use crate::input as i;
+    let k = (r.w - 16.0) / 780.0;
+    let (ox, oy) = (r.x + 8.0 + 30.0 * k, r.y + 8.0 + 14.0 * k);
+    let line = t.stroke;
+    cv.path(FRONT_L, ox, oy, k, line, Some(1.2));
+    cv.path(FRONT_R, ox, oy, k, line, Some(1.2));
+    cv.stroke(Rect::new(ox + 110.0 * k, oy + 3.0 * k, 500.0 * k, 326.0 * k), 4.0, line, 1.2);
+    let pill = |cv: &mut Canvas, x: f32, y: f32, w: f32, s: &str, hi: bool| {
+        let c = Rect::new(ox + x * k - w / 2.0, oy + y * k - 8.0, w, 16.0);
+        cv.fill(c, 4.0, if hi { t.ac } else { t.ctl });
+        cv.text(s, c, 9.5, true, Align::Center, if hi { t.on } else { t.tx });
+    };
+    let on = |bit: u32| pressed & bit != 0;
+    if back {
+        for (x, y, w, s) in [(58.0, 32.0, 30.0, "RT"), (662.0, 32.0, 30.0, "LT"), (44.0, 135.0, 24.0, "M3"), (92.0, 135.0, 24.0, "Y3"), (636.0, 120.0, 26.0, "Y1"), (636.0, 172.0, 26.0, "Y2"), (0.0, 196.0, 24.0, "M1"), (0.0, 232.0, 24.0, "M2")] {
+            pill(cv, x, y, w, s, false);
+        }
+        cv.text("retro", Rect::new(r.x, r.y + r.h / 2.0 - 10.0, r.w, 20.0), 11.0, false, Align::Center, t.mut_);
+    } else {
+        cv.stroke(Rect::new(ox + 132.0 * k, oy + 24.0 * k, 456.0 * k, 284.0 * k), 3.0, line, 0.8);
+        pill(cv, 34.0, 0.0, 26.0, "LB", on(i::LB));
+        pill(cv, 686.0, 0.0, 26.0, "RB", on(i::RB));
+        pill(cv, 68.0, 36.0, 52.0, "Legion L", on(i::LEGION_L));
+        pill(cv, 652.0, 36.0, 52.0, "Legion R", on(i::LEGION_R));
+        cv.ring(ox + 50.0 * k, oy + 88.0 * k, 22.0 * k, line, 1.4);
+        cv.path(CROSS, ox, oy, k, t.ctl, None);
+        pill(cv, 60.0, 214.0, 40.0, "Menu", on(i::MENU));
+        pill(cv, 60.0, 252.0, 40.0, "Vista", on(i::VIEW));
+        for (x, y, s, bit) in [(668.0, 66.0, "Y", i::Y), (646.0, 90.0, "X", i::X), (690.0, 90.0, "B", i::B), (668.0, 114.0, "A", i::A)] {
+            let (cx, cy) = (ox + x * k, oy + y * k);
+            cv.disc(cx, cy, 6.5, if on(bit) { t.ac } else { t.ctl });
+            cv.text(s, Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0), 9.0, true, Align::Center, if on(bit) { t.on } else { t.tx });
+        }
+        cv.ring(ox + 644.0 * k, oy + 164.0 * k, 22.0 * k, line, 1.4);
+        cv.stroke(Rect::new(ox + 628.0 * k, oy + 200.0 * k, 66.0 * k, 62.0 * k), 2.0, line, 1.2);
+    }
 }
