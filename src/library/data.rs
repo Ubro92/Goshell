@@ -21,6 +21,43 @@ pub struct Data {
     pub chosen: HashMap<String, String>,
     /// Cartella delle copertine già scaricate da GameShelf.
     pub gameshelf_covers: Option<PathBuf>,
+    pub favorites: HashSet<String>,
+    /// Categorie dell'utente, in ordine: (nome, id dei giochi).
+    pub cats: Vec<(String, HashSet<String>)>,
+    /// Titoli, giochi aggiunti e rimossi da Goshell (i soli che riscrive).
+    pub own_titles: HashMap<String, String>,
+    pub own_manual: Vec<Game>,
+    pub removed: HashSet<String>,
+    pub look: Look,
+}
+
+/// Aspetto della griglia: indici nelle rispettive liste di scelte.
+#[derive(Default, Clone, Copy)]
+pub struct Look {
+    pub size: usize,
+    pub shape: usize,
+    pub effect: usize,
+    pub background: usize,
+    pub titles: bool,
+}
+
+pub const SIZES: [(&str, f32); 3] = [("Medie", 148.0), ("Grandi", 190.0), ("Piccole", 118.0)];
+pub const SHAPES: [(&str, f32); 2] = [("Verticali", 1.5), ("Quadrate", 1.0)];
+pub const EFFECTS: [&str; 4] = ["Zoom", "Respiro", "Bagliore", "Nessuno"];
+pub const BACKGROUNDS: [&str; 3] = ["Tema", "Nero", "Tinta accent"];
+
+fn manual_game(m: &Value) -> Option<Game> {
+    let g = Game {
+        id: s(m, "Id").into(),
+        name: s(m, "Name").into(),
+        source: "manual".into(),
+        kind: s(m, "Kind").into(),
+        target: s(m, "Target").into(),
+        args: s(m, "Args").into(),
+        work_dir: s(m, "WorkDir").into(),
+        cover: String::new(),
+    };
+    (!g.id.is_empty() && !g.target.is_empty()).then_some(g)
 }
 
 pub fn dir() -> PathBuf {
@@ -75,19 +112,10 @@ impl Data {
         }
         self.alpha = s(u, "TileSort") == "alpha";
         self.off.extend(u["Sources"].as_object().into_iter().flatten().filter(|(_, on)| on.as_bool() == Some(false)).map(|(k, _)| k.clone()));
-        for m in u["Manual"].as_array().into_iter().flatten() {
-            let g = Game {
-                id: s(m, "Id").into(),
-                name: s(m, "Name").into(),
-                source: "manual".into(),
-                kind: s(m, "Kind").into(),
-                target: s(m, "Target").into(),
-                args: s(m, "Args").into(),
-                work_dir: s(m, "WorkDir").into(),
-                cover: String::new(),
-            };
-            if !g.id.is_empty() && !g.target.is_empty() {
-                self.manual.push(g);
+        self.manual.extend(u["Manual"].as_array().into_iter().flatten().filter_map(manual_game));
+        for c in u["Cats"].as_array().into_iter().flatten() {
+            if !s(c, "Name").is_empty() {
+                self.cats.push((s(c, "Name").into(), strings(&c["Games"]).collect()));
             }
         }
         for (key, path) in u["CoverPaths"].as_object().into_iter().flatten() {
@@ -110,11 +138,44 @@ impl Data {
         if let Some(a) = u["alpha"].as_bool() {
             self.alpha = a;
         }
+        self.favorites.extend(strings(&u["favorites"]));
+        // una volta salvate da Goshell, le categorie sono quelle di Goshell
+        if let Some(c) = u["cats"].as_array() {
+            self.cats = c.iter().map(|c| (s(c, "name").to_string(), strings(&c["games"]).collect())).collect();
+        }
+        for (id, t) in u["titles"].as_object().into_iter().flatten() {
+            if let Some(t) = t.as_str() {
+                self.own_titles.insert(id.clone(), t.into());
+                self.titles.insert(id.clone(), t.into());
+            }
+        }
+        self.own_manual = u["manual"].as_array().into_iter().flatten().filter_map(manual_game).collect();
+        self.manual.extend(self.own_manual.iter().cloned());
+        self.removed.extend(strings(&u["removed"]));
+        let n = |k: &str, len: usize| (u["look"][k].as_u64().unwrap_or(0) as usize).min(len - 1);
+        self.look = Look {
+            size: n("size", SIZES.len()),
+            shape: n("shape", SHAPES.len()),
+            effect: n("effect", EFFECTS.len()),
+            background: n("background", BACKGROUNDS.len()),
+            titles: u["look"]["titles"].as_bool().unwrap_or(false),
+        };
     }
 
     /// Scrive solo quello che appartiene a Goshell; GameShelf non viene mai modificato.
     pub fn save(&self, shown: &HashSet<String>) {
-        let v = j!({ "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha });
+        let cats: Vec<Value> = self.cats.iter().map(|(n, g)| j!({"name": n, "games": g})).collect();
+        let manual: Vec<Value> = self
+            .own_manual
+            .iter()
+            .map(|g| j!({"Id": g.id, "Name": g.name, "Kind": g.kind, "Target": g.target, "Args": g.args, "WorkDir": g.work_dir}))
+            .collect();
+        let l = self.look;
+        let v = j!({
+            "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha,
+            "favorites": self.favorites, "cats": cats, "titles": self.own_titles, "manual": manual, "removed": self.removed,
+            "look": { "size": l.size, "shape": l.shape, "effect": l.effect, "background": l.background, "titles": l.titles },
+        });
         let _ = std::fs::create_dir_all(dir());
         let _ = std::fs::write(dir().join("user.json"), v.to_string());
     }
@@ -127,10 +188,11 @@ impl Data {
     /// Aggiunge i giochi manuali e i titoli corretti, poi ordina.
     pub fn arrange(&self, games: &mut Vec<Game>) {
         for m in &self.manual {
-            if !games.iter().any(|g| g.id == m.id) {
+            if !self.removed.contains(&m.id) && !games.iter().any(|g| g.id == m.id) {
                 games.push(m.clone());
             }
         }
+        games.retain(|g| !self.removed.contains(&g.id));
         for g in games.iter_mut() {
             if let Some(t) = self.titles.get(&g.id) {
                 g.name = t.clone();

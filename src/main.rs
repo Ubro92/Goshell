@@ -140,6 +140,10 @@ fn open_library() {
 
 /// Libreria e tendina restano aperte finché il fuoco è su una delle due.
 fn focus_lost() {
+    // una finestra di scelta file aperta dalla libreria non la deve chiudere
+    if shelf::modal() {
+        return;
+    }
     let front = unsafe { GetForegroundWindow() };
     if Some(front) == drawer_hwnd() || Some(front) == shelf::window() {
         return;

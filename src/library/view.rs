@@ -1,22 +1,25 @@
 //! La finestra della libreria. Stato, immagini e risorse grafiche esistono solo mentre è aperta.
 use super::covers;
 use super::data::{self, Data};
+use super::panel::{self, Act, Panel};
 use super::scan::{self, Game};
 use crate::app::Nav;
-use crate::draw::{Align, Canvas, Rect};
+use crate::draw::{Align, Canvas, Color, Rect};
 use crate::{sys, ui};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::core::{w, Interface, HSTRING};
+use std::time::Instant;
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -27,13 +30,20 @@ pub const WM_GAMES: u32 = WM_APP + 10;
 pub const WM_COVERS: u32 = WM_APP + 11;
 
 const HIDDEN: &str = "hidden";
-const TILE: f32 = 148.0;
+const FAVORITES: &str = "fav";
+const CATEGORY: &str = "cat:";
 const GAP: f32 = 16.0;
 const TOP: f32 = 66.0;
 const BOTTOM: f32 = 52.0;
 
 static SCANNING: AtomicBool = AtomicBool::new(false);
 static FETCHING: AtomicBool = AtomicBool::new(false);
+static MODAL: AtomicBool = AtomicBool::new(false);
+const TIMER_BREATH: usize = 1;
+
+pub fn modal() -> bool {
+    MODAL.load(Ordering::SeqCst)
+}
 
 struct Library {
     hwnd: HWND,
@@ -54,12 +64,19 @@ struct Library {
     max_scroll: f32,
     download: bool,
     previous: HWND,
+    panel: Option<Panel>,
+    /// Righe del pannello aperto, per il tocco.
+    rows: Vec<(Rect, usize)>,
+    /// Pulsanti in basso, per il tocco.
+    hints: Vec<(Rect, Nav)>,
+    start: Instant,
 }
 
 thread_local! {
     static LIB: RefCell<Option<Library>> = const { RefCell::new(None) };
     /// (y iniziale, scorrimento iniziale, sta trascinando)
     static TOUCH: RefCell<Option<(f32, f32, bool)>> = const { RefCell::new(None) };
+    static PRESSED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 fn with<R>(f: impl FnOnce(&mut Library) -> R) -> Option<R> {
@@ -147,12 +164,13 @@ pub fn open(download: bool, drawer: Option<HWND>) {
         let library = Library {
             hwnd, canvas, theme: ui::Theme::new(light, sys::accent(light)), data, shown: Data::shown(), games,
             filter: "all".into(), focus: 0, scroll: 0.0, follow: false, columns: 1, images: HashMap::new(),
-            tiles: vec![], chips: vec![], max_scroll: 0.0, download, previous,
+            tiles: vec![], chips: vec![], max_scroll: 0.0, download, previous, panel: None, rows: vec![], hints: vec![], start: Instant::now(),
         };
         LIB.with(|l| *l.borrow_mut() = Some(library));
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
     }
+    breathing();
     refresh();
 }
 
@@ -242,23 +260,37 @@ impl Library {
                 let hidden = self.data.hidden.contains(&g.id);
                 if self.filter == HIDDEN {
                     hidden
+                } else if hidden || self.data.off.contains(&g.source) {
+                    false
+                } else if self.filter == FAVORITES {
+                    self.data.favorites.contains(&g.id)
+                } else if let Some(cat) = self.filter.strip_prefix(CATEGORY) {
+                    self.data.cats.iter().any(|c| c.0 == cat && c.1.contains(&g.id))
                 } else {
-                    !hidden && !self.data.off.contains(&g.source) && (self.filter == "all" || self.filter == g.source)
+                    self.filter == "all" || self.filter == g.source
                 }
             })
             .collect()
     }
 
     /// Voci della barra: solo gli store che hanno almeno un gioco.
-    fn filters(&self) -> Vec<(String, &'static str)> {
-        let mut out = vec![("all".to_string(), "Tutti")];
+    fn filters(&self) -> Vec<(String, String)> {
+        let mut out = vec![("all".to_string(), "Tutti".to_string())];
+        if !self.data.favorites.is_empty() {
+            out.push((FAVORITES.to_string(), "Preferiti".to_string()));
+        }
+        for (name, games) in &self.data.cats {
+            if !games.is_empty() {
+                out.push((format!("{CATEGORY}{name}"), name.clone()));
+            }
+        }
         for (id, name) in scan::SOURCES {
             if !self.data.off.contains(id) && self.games.iter().any(|g| g.source == id && !self.data.hidden.contains(&g.id)) {
-                out.push((id.to_string(), name));
+                out.push((id.to_string(), name.to_string()));
             }
         }
         if self.games.iter().any(|g| self.data.hidden.contains(&g.id)) {
-            out.push((HIDDEN.to_string(), "Nascosti"));
+            out.push((HIDDEN.to_string(), "Nascosti".to_string()));
         }
         out
     }
@@ -275,22 +307,287 @@ impl Library {
         self.set_filter(f[(i + d).rem_euclid(f.len() as i32) as usize].0.clone());
     }
 
-    /// Nasconde il gioco scelto, o lo rimette in vista se si guarda "Nascosti".
-    fn toggle_hidden(&mut self) {
-        let Some(&i) = self.visible().get(self.focus) else { return };
-        let id = self.games[i].id.clone();
-        if self.data.hidden.remove(&id) {
-            self.shown.insert(id);
-        } else {
-            self.shown.remove(&id);
-            self.data.hidden.insert(id);
-        }
+    fn selected(&self) -> Option<usize> {
+        self.visible().get(self.focus).copied()
+    }
+
+    fn save(&mut self) {
         self.data.save(&self.shown);
+    }
+
+    /// Dopo una modifica: riordina e tiene il fuoco sullo stesso gioco.
+    fn changed(&mut self, id: &str) {
+        self.save();
+        self.data.arrange(&mut self.games);
         if self.visible().is_empty() {
             self.set_filter("all".into());
         }
-        self.focus = self.focus.min(self.visible().len().saturating_sub(1));
+        let list = self.visible();
+        match list.iter().position(|&i| self.games[i].id == id) {
+            Some(n) => self.focus = n,
+            None => self.focus = self.focus.min(list.len().saturating_sub(1)),
+        }
+        self.follow = true;
     }
+}
+
+/// Timer dell'effetto "Respiro": gira solo se serve.
+fn breathing() {
+    let Some(hwnd) = window() else { return };
+    let on = with(|l| data::EFFECTS[l.data.look.effect] == "Respiro").unwrap_or(false);
+    unsafe {
+        if on {
+            SetTimer(hwnd, TIMER_BREATH, 50, None);
+        } else {
+            let _ = KillTimer(hwnd, TIMER_BREATH);
+        }
+    }
+}
+
+/// Finestra di Windows per scegliere un file.
+fn pick_file(filter: &str) -> Option<String> {
+    let owner = window()?;
+    let filter: Vec<u16> = filter.encode_utf16().chain([0, 0]).collect();
+    let filter: Vec<u16> = filter.into_iter().map(|c| if c == b'|' as u16 { 0 } else { c }).collect();
+    let mut buf = [0u16; 1024];
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    MODAL.store(true, Ordering::SeqCst);
+    let ok = unsafe { GetOpenFileNameW(&mut o) }.as_bool();
+    MODAL.store(false, Ordering::SeqCst);
+    unsafe {
+        let _ = SetForegroundWindow(owner);
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (ok && end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Copia l'immagine scelta fra le copertine di Goshell.
+fn set_cover(id: &str, file: Option<&str>) -> bool {
+    let dir = data::dir().join("covers");
+    let name = covers::safe(id);
+    for e in ["custom.png", "custom.jpg"] {
+        let _ = std::fs::remove_file(dir.join(format!("{name}.{e}")));
+    }
+    let Some(file) = file else { return true };
+    let e = if file.to_lowercase().ends_with(".png") { "custom.png" } else { "custom.jpg" };
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::copy(file, dir.join(format!("{name}.{e}"))).is_ok()
+}
+
+fn add_game() {
+    let Some(path) = pick_file("Programmi e collegamenti|*.exe;*.lnk;*.bat;*.url") else { return };
+    with(|l| {
+        let name = Path::new(&path).file_stem().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+        let id = format!("manual:{:x}", data::ticks());
+        let work_dir = Path::new(&path).parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let game = Game { id: id.clone(), name, source: "manual".into(), kind: "exe".into(), target: path.clone(), work_dir, ..Default::default() };
+        l.data.own_manual.push(game.clone());
+        l.data.manual.push(game);
+        l.set_filter("all".into());
+        l.changed(&id);
+    });
+}
+
+/// Esegue la voce scelta nel pannello.
+fn act(a: Act) {
+    let Some(id) = with(|l| l.panel.as_ref().map(|p| p.game.clone())).flatten() else { return };
+    match a {
+        Act::Close => {
+            with(|l| l.panel = None);
+        }
+        Act::Play => {
+            let n = with(|l| {
+                l.panel = None;
+                l.focus
+            });
+            if let Some(n) = n {
+                return launch(n);
+            }
+        }
+        Act::Cover => {
+            if let Some(file) = pick_file("Immagini|*.jpg;*.jpeg;*.png") {
+                let ok = set_cover(&id, Some(&file));
+                with(|l| {
+                    l.images.clear();
+                    if ok {
+                        l.panel = None;
+                    }
+                });
+            }
+        }
+        Act::CoverReset => {
+            set_cover(&id, None);
+            with(|l| {
+                l.images.clear();
+                l.panel = None;
+                fetch_covers(l);
+            });
+        }
+        Act::Add => {
+            with(|l| l.panel = None);
+            add_game();
+        }
+        Act::Refresh => {
+            with(|l| l.panel = None);
+            refresh();
+        }
+        Act::Keyboard => sys::send_keys(&[VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)]),
+        other => {
+            with(|l| apply(l, other, &id));
+        }
+    }
+    breathing();
+    redraw();
+}
+
+/// Voci del pannello che cambiano solo i dati.
+fn apply(l: &mut Library, a: Act, id: &str) {
+    let name = l.games.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_default();
+    match a {
+        Act::Favorite => {
+            if !l.data.favorites.remove(id) {
+                l.data.favorites.insert(id.into());
+            }
+            l.changed(id);
+        }
+        Act::Hide => {
+            if l.data.hidden.remove(id) {
+                l.shown.insert(id.into());
+            } else {
+                l.shown.remove(id);
+                l.data.hidden.insert(id.into());
+            }
+            l.panel = None;
+            l.changed(id);
+        }
+        Act::Remove => {
+            l.data.removed.insert(id.into());
+            l.data.own_manual.retain(|g| g.id != id);
+            l.data.manual.retain(|g| g.id != id);
+            l.games.retain(|g| g.id != id);
+            l.panel = None;
+            l.changed(id);
+        }
+        Act::Rename => l.panel = Some(Panel::text(id, panel::Purpose::Rename, &name)),
+        Act::Categories => l.panel = Some(Panel::new(panel::Page::Categories, id)),
+        Act::Category(i) => {
+            if let Some(c) = l.data.cats.get_mut(i) {
+                if !c.1.remove(id) {
+                    c.1.insert(id.into());
+                }
+            }
+            l.changed(id);
+        }
+        Act::NewCategory => l.panel = Some(Panel::text(id, panel::Purpose::Category, "")),
+        Act::DeleteCategories => {
+            l.data.cats.retain(|c| !c.1.is_empty());
+            l.changed(id);
+        }
+        Act::Confirm => {
+            let Some(p) = l.panel.take() else { return };
+            let text = p.buffer.trim().to_string();
+            match p.page {
+                panel::Page::Text(panel::Purpose::Rename) if !text.is_empty() => {
+                    l.data.own_titles.insert(id.into(), text.clone());
+                    l.data.titles.insert(id.into(), text.clone());
+                    l.changed(id);
+                }
+                panel::Page::Text(panel::Purpose::Category) => {
+                    if !text.is_empty() {
+                        match l.data.cats.iter().position(|c| c.0 == text) {
+                            Some(i) => {
+                                l.data.cats[i].1.insert(id.into());
+                            }
+                            None => l.data.cats.push((text, [id.to_string()].into())),
+                        }
+                        l.changed(id);
+                    }
+                    l.panel = Some(Panel::new(panel::Page::Categories, id));
+                }
+                _ => {}
+            }
+        }
+        Act::Sort => {
+            l.data.alpha = !l.data.alpha;
+            l.changed(id);
+        }
+        Act::Size | Act::Shape | Act::Effect | Act::Background | Act::Titles => {
+            panel::cycle(&mut l.data.look, a, 1);
+            l.images.clear();
+            l.follow = true;
+            l.save();
+        }
+        _ => {}
+    }
+}
+
+/// Righe del pannello aperto.
+fn rows(l: &Library) -> Vec<panel::Row> {
+    let Some(p) = &l.panel else { return vec![] };
+    let game = l.games.iter().find(|g| g.id == p.game);
+    panel::rows(p, &l.data, game)
+}
+
+/// Comandi mentre è aperto un pannello.
+fn panel_nav(n: Nav) {
+    let action = with(|l| {
+        let list = rows(l);
+        let count = list.len().max(1);
+        let look_key = |a: Act| matches!(a, Act::Size | Act::Shape | Act::Effect | Act::Background);
+        let p = l.panel.as_mut()?;
+        match n {
+            Nav::Up => p.focus = (p.focus + count - 1) % count,
+            Nav::Down => p.focus = (p.focus + 1) % count,
+            Nav::Left | Nav::Right => {
+                let a = list.get(p.focus)?.2;
+                if look_key(a) {
+                    panel::cycle(&mut l.data.look, a, if matches!(n, Nav::Left) { -1 } else { 1 });
+                    l.images.clear();
+                    l.follow = true;
+                    l.save();
+                }
+            }
+            Nav::Ok => return list.get(p.focus).map(|r| r.2),
+            Nav::Back | Nav::Edit | Nav::Options => {
+                l.panel = match p.page {
+                    panel::Page::Categories | panel::Page::Text(panel::Purpose::Rename) => Some(Panel::new(panel::Page::Game, &p.game)),
+                    panel::Page::Text(panel::Purpose::Category) => Some(Panel::new(panel::Page::Categories, &p.game)),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+        None
+    })
+    .flatten();
+    match action {
+        Some(a) => act(a),
+        None => {
+            breathing();
+            redraw();
+        }
+    }
+}
+
+/// Apre il menu del gioco selezionato, o le opzioni.
+fn open_panel(page: panel::Page) {
+    with(|l| {
+        let id = l.selected().map(|i| l.games[i].id.clone());
+        match (page, id) {
+            (panel::Page::Options, id) => l.panel = Some(Panel::new(page, &id.unwrap_or_default())),
+            (_, Some(id)) => l.panel = Some(Panel::new(page, &id)),
+            _ => {}
+        }
+    });
+    redraw();
 }
 
 /// Avvia il gioco scelto e chiude.
@@ -374,6 +671,15 @@ fn shortcut(target: &str, args: &str, folder: &str) -> Option<String> {
 }
 
 pub fn nav(n: Nav) {
+    if with(|l| l.panel.is_some()).unwrap_or(false) {
+        return panel_nav(n);
+    }
+    if matches!(n, Nav::Edit) {
+        return open_panel(panel::Page::Game);
+    }
+    if matches!(n, Nav::Options) {
+        return open_panel(panel::Page::Options);
+    }
     if matches!(n, Nav::Back) {
         return close(true);
     }
@@ -392,7 +698,6 @@ pub fn nav(n: Nav) {
             Nav::Down if l.focus / l.columns < last / l.columns => l.focus = (l.focus + l.columns).min(last),
             Nav::PrevTab => l.step_filter(-1),
             Nav::NextTab => l.step_filter(1),
-            Nav::Edit => l.toggle_hidden(),
             _ => {}
         }
         l.follow = true;
@@ -425,22 +730,34 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
     l.focus = l.focus.min(list.len().saturating_sub(1));
     let filters = l.filters();
     let margin = 28.0;
-    let columns = (((width - 2.0 * margin + GAP) / (TILE + GAP)).floor() as usize).max(1);
+    let look = l.data.look;
+    let columns = (((width - 2.0 * margin + GAP) / (data::SIZES[look.size].1 + GAP)).floor() as usize).max(1);
     let tw = (width - 2.0 * margin - GAP * (columns - 1) as f32) / columns as f32;
-    let th = tw * 1.5;
+    let th = tw * data::SHAPES[look.shape].1;
+    // con i titoli ogni riga è un po' più alta
+    let row = th + GAP + if look.titles { 20.0 } else { 0.0 };
     l.columns = columns;
     let view = height - TOP - BOTTOM;
     let rows = list.len().div_ceil(columns);
-    l.max_scroll = (rows as f32 * (th + GAP) + GAP - view).max(0.0);
+    l.max_scroll = (rows as f32 * row + GAP - view).max(0.0);
     if std::mem::take(&mut l.follow) {
-        let y = (l.focus / columns) as f32 * (th + GAP);
-        l.scroll = l.scroll.clamp(y + th + 2.0 * GAP - view, y.max(y + th + 2.0 * GAP - view));
+        let y = (l.focus / columns) as f32 * row;
+        let low = y + row + GAP - view;
+        l.scroll = l.scroll.clamp(low, y.max(low));
     }
     l.scroll = l.scroll.clamp(0.0, l.max_scroll);
 
     let cv = &mut l.canvas;
     let t = &l.theme;
-    cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, t.bg);
+    let bg = match look.background {
+        1 => Color::rgb(0, 0, 0),
+        2 => {
+            let mix = |a: u8, b: u8| (a as u32 * 82 + b as u32 * 18) as u32 / 100;
+            Color::rgb(mix(t.bg.0, t.ac.0) as u8, mix(t.bg.1, t.ac.1) as u8, mix(t.bg.2, t.ac.2) as u8)
+        }
+        _ => t.bg,
+    };
+    cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, bg);
 
     // barra degli store, fra LB e RB
     l.chips.clear();
@@ -451,7 +768,7 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
     badge(cv, margin, "LB");
     let mut x = margin + 36.0;
     let room = width - x - margin - 36.0 - 70.0;
-    let natural: Vec<f32> = filters.iter().map(|f| 30.0 + f.1.len() as f32 * 7.6).collect();
+    let natural: Vec<f32> = filters.iter().map(|f| 30.0 + f.1.chars().count() as f32 * 7.6).collect();
     let k = (room / (natural.iter().sum::<f32>() + 6.0 * natural.len() as f32)).min(1.0);
     for ((id, name), w) in filters.iter().zip(&natural) {
         let r = Rect::new(x, 18.0, w * k, 34.0);
@@ -472,22 +789,38 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
     let mut more = false;
     let mut loads = 4;
     let mut on_screen = HashSet::new();
+    let breath = (l.start.elapsed().as_secs_f32() * 2.2).sin() * 0.5 + 0.5;
     for (n, &i) in list.iter().enumerate() {
         let g = &l.games[i];
         let x = margin + (n % columns) as f32 * (tw + GAP);
-        let y = TOP + GAP + (n / columns) as f32 * (th + GAP) - l.scroll;
-        if y + th < TOP || y > TOP + view {
+        let y = TOP + GAP + (n / columns) as f32 * row - l.scroll;
+        if y + row < TOP || y > TOP + view {
             continue;
         }
         on_screen.insert(g.id.clone());
-        let r = Rect::new(x, y, tw, th);
+        let tile = Rect::new(x, y, tw, th);
+        let selected = n == l.focus;
+        let grow = match data::EFFECTS[look.effect] {
+            "Zoom" if selected => 6.0,
+            "Respiro" if selected => 2.0 + 4.0 * breath,
+            _ => 0.0,
+        };
+        let r = Rect::new(x - grow, y - grow * th / tw, tw + 2.0 * grow, th + 2.0 * grow * th / tw);
         if !l.images.contains_key(&g.id) {
             if loads > 0 {
                 loads -= 1;
-                let b = covers::local(g, &l.data).and_then(|p| cv.image(&p, tw, th));
+                // un po' più grande della tessera, per non sgranare con lo zoom
+                let b = covers::local(g, &l.data).and_then(|p| cv.image(&p, tw + 12.0, th + 12.0 * th / tw));
                 l.images.insert(g.id.clone(), b);
             } else {
                 more = true;
+            }
+        }
+        if selected && data::EFFECTS[look.effect] == "Bagliore" {
+            for k in 1..=4 {
+                let d = 3.0 + 3.0 * k as f32;
+                let glow = Color(t.ac.0, t.ac.1, t.ac.2, 110 - 24 * k as u8);
+                cv.stroke(Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d), 10.0 + d, glow, 3.0);
             }
         }
         cv.fill(r, 10.0, t.card);
@@ -503,10 +836,17 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
             }
             None => {}
         }
-        if n == l.focus {
-            cv.stroke(Rect::new(x - 4.0, y - 4.0, tw + 8.0, th + 8.0), 13.0, t.ac, 3.0);
+        if l.data.favorites.contains(&g.id) {
+            cv.disc(r.x + 14.0, r.y + 14.0, 9.0, Color(0, 0, 0, 170));
+            cv.text("★", Rect::new(r.x + 4.0, r.y + 4.0, 20.0, 19.0), 12.0, true, Align::Center, Color::rgb(255, 205, 40));
         }
-        l.tiles.push((r, n));
+        if look.titles {
+            cv.text(&g.name, Rect::new(x, y + th + 6.0, tw, 18.0), 12.0, selected, Align::Center, if selected { t.tx } else { t.mut_ });
+        }
+        if selected {
+            cv.stroke(Rect::new(r.x - 4.0, r.y - 4.0, r.w + 8.0, r.h + 8.0), 13.0, t.ac, 3.0);
+        }
+        l.tiles.push((tile, n));
     }
     cv.unclip();
     // in memoria restano solo le copertine vicine a quelle in vista
@@ -525,15 +865,60 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
         let g = &l.games[i];
         cv.text(&format!("{}  ·  {}", g.name, scan::source_name(&g.source)), Rect::new(margin, foot, width - 420.0, BOTTOM), 15.0, true, Align::Left, t.tx);
     }
-    let hide = if l.filter == HIDDEN { "Mostra" } else { "Nascondi" };
-    let mut x = width - margin - 340.0;
-    for (key, label) in [("A", "Gioca"), ("Y", hide), ("X", "Aggiorna"), ("B", "Chiudi")] {
+    l.hints.clear();
+    let mut x = width - margin - 370.0;
+    for (key, label, n) in [("A", "Gioca", Nav::Ok), ("Y", "Gioco", Nav::Edit), ("≡", "Opzioni", Nav::Options), ("B", "Chiudi", Nav::Back)] {
         cv.stroke(Rect::new(x, foot + 17.0, 19.0, 19.0), 9.5, t.stroke, 1.0);
         cv.text(key, Rect::new(x, foot + 17.0, 19.0, 18.0), 10.5, true, Align::Center, t.tx);
         cv.text(label, Rect::new(x + 24.0, foot, 70.0, BOTTOM), 12.5, false, Align::Left, t.mut_);
-        x += 88.0;
+        l.hints.push((Rect::new(x - 4.0, foot, 92.0, BOTTOM), n));
+        x += 96.0;
     }
+    draw_panel(l, width, height);
     more
+}
+
+fn draw_panel(l: &mut Library, width: f32, height: f32) {
+    l.rows.clear();
+    let list = rows(l);
+    let Some(p) = &l.panel else { return };
+    let title = match p.page {
+        panel::Page::Options => "Opzioni libreria".to_string(),
+        panel::Page::Categories => "Categorie".to_string(),
+        panel::Page::Text(panel::Purpose::Rename) => "Rinomina".to_string(),
+        panel::Page::Text(panel::Purpose::Category) => "Nuova categoria".to_string(),
+        panel::Page::Game => l.games.iter().find(|g| g.id == p.game).map(|g| g.name.clone()).unwrap_or_default(),
+    };
+    let text = matches!(p.page, panel::Page::Text(_));
+    let cv = &mut l.canvas;
+    let t = &l.theme;
+    cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, Color(0, 0, 0, 150));
+    let row = 42.0;
+    let w = 420.0f32.min(width - 24.0);
+    let head = if text { 108.0 } else { 56.0 };
+    let visible = (((height - head - 40.0) / row) as usize).clamp(1, list.len().max(1));
+    let h = head + visible as f32 * row + 12.0;
+    let (x, y) = ((width - w) / 2.0, (height - h) / 2.0);
+    cv.fill(Rect::new(x, y, w, h), 12.0, t.bg);
+    cv.stroke(Rect::new(x, y, w, h), 12.0, t.stroke, 1.0);
+    cv.text(&title, Rect::new(x + 20.0, y + 12.0, w - 40.0, 32.0), 18.0, true, Align::Left, t.tx);
+    if text {
+        let field = Rect::new(x + 16.0, y + 54.0, w - 32.0, 42.0);
+        cv.fill(field, 6.0, t.ctl);
+        cv.fill(Rect::new(field.x, field.y + 40.0, field.w, 2.0), 0.0, t.ac);
+        cv.text(&format!("{}|", p.buffer), Rect::new(field.x + 12.0, field.y, field.w - 24.0, field.h), 15.0, false, Align::Left, t.tx);
+    }
+    // se le voci non ci stanno, l'elenco segue il fuoco
+    let first = (p.focus + 1).saturating_sub(visible);
+    for (i, (label, value, _)) in list.iter().enumerate().skip(first).take(visible) {
+        let r = Rect::new(x + 10.0, y + head + (i - first) as f32 * row, w - 20.0, row - 4.0);
+        let on = i == p.focus;
+        cv.fill(r, 6.0, if on { t.ac } else { t.card });
+        let color = if on { t.on } else { t.tx };
+        cv.text(label, Rect::new(r.x + 14.0, r.y, r.w - 140.0, r.h), 14.0, on, Align::Left, color);
+        cv.text(value, Rect::new(r.x + r.w - 150.0, r.y, 136.0, r.h), 13.0, false, Align::Right, if on { t.on } else { t.mut_ });
+        l.rows.push((r, i));
+    }
 }
 
 fn paint(hwnd: HWND) {
@@ -566,7 +951,38 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ACTIVATE if (wp.0 & 0xffff) as u32 == WA_INACTIVE => {
             let _ = PostMessageW(crate::MAIN.get(), crate::WM_FOCUSLOST, WPARAM(0), LPARAM(0));
         }
+        WM_TIMER => redraw(),
+        WM_CHAR => {
+            let typed = with(|l| {
+                let p = l.panel.as_mut()?;
+                if !matches!(p.page, panel::Page::Text(_)) {
+                    return None;
+                }
+                match char::from_u32(wp.0 as u32) {
+                    Some('\u{8}') => {
+                        p.buffer.pop();
+                    }
+                    Some(c) if !c.is_control() && p.buffer.chars().count() < 60 => p.buffer.push(c),
+                    _ => {}
+                }
+                Some(())
+            })
+            .flatten();
+            if typed.is_some() {
+                redraw();
+            }
+        }
         WM_KEYDOWN => {
+            if with(|l| l.panel.as_ref().is_some_and(|p| matches!(p.page, panel::Page::Text(_)))).unwrap_or(false) {
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_RETURN => act(Act::Confirm),
+                    VK_ESCAPE => panel_nav(Nav::Back),
+                    VK_UP => panel_nav(Nav::Up),
+                    VK_DOWN => panel_nav(Nav::Down),
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             let n = match VIRTUAL_KEY(wp.0 as u16) {
                 VK_UP => Some(Nav::Up),
                 VK_DOWN => Some(Nav::Down),
@@ -578,6 +994,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 VIRTUAL_KEY(0x45) => Some(Nav::NextTab),
                 VIRTUAL_KEY(0x59) => Some(Nav::Edit),
                 VK_F5 => Some(Nav::Refresh),
+                VIRTUAL_KEY(0x4F) => Some(Nav::Options),
                 _ => None,
             };
             if let Some(n) = n {
@@ -589,6 +1006,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let scroll = with(|l| l.scroll).unwrap_or(0.0);
             SetCapture(hwnd);
             TOUCH.with(|t| t.replace(Some((y, scroll, false))));
+            PRESSED.with(|p| p.set(Some(Instant::now())));
         }
         WM_MOUSEMOVE => {
             let (_, y) = point();
@@ -608,13 +1026,44 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let _ = ReleaseCapture();
             if let Some((_, _, false)) = t {
                 let (x, y) = point();
+                let long = PRESSED.with(|p| p.take()).is_some_and(|t| t.elapsed().as_millis() > 500);
+                if with(|l| l.panel.is_some()).unwrap_or(false) {
+                    let a = with(|l| {
+                        let i = l.rows.iter().find(|r| r.0.has(x, y)).map(|r| r.1);
+                        match i {
+                            Some(i) => {
+                                if let Some(p) = l.panel.as_mut() {
+                                    p.focus = i;
+                                }
+                                rows(l).get(i).map(|r| r.2)
+                            }
+                            // un tocco fuori dalle voci chiude, ma non mentre si scrive
+                            None => (!l.panel.as_ref().is_some_and(|p| matches!(p.page, panel::Page::Text(_)))).then_some(Act::Close),
+                        }
+                    })
+                    .flatten();
+                    if let Some(a) = a {
+                        act(a);
+                    }
+                    return LRESULT(0);
+                }
+                if let Some(n) = with(|l| l.hints.iter().find(|h| h.0.has(x, y)).map(|h| h.1)).flatten() {
+                    nav(n);
+                    return LRESULT(0);
+                }
                 let chip = with(|l| l.chips.iter().find(|c| c.0.has(x, y)).map(|c| c.1.clone())).flatten();
                 if let Some(c) = chip {
                     with(|l| l.set_filter(c));
                     redraw();
                 } else if y >= TOP {
                     if let Some(n) = with(|l| l.tiles.iter().find(|c| c.0.has(x, y)).map(|c| c.1)).flatten() {
-                        launch(n);
+                        // tenendo premuto si apre il menu del gioco
+                        if long {
+                            with(|l| l.focus = n);
+                            open_panel(panel::Page::Game);
+                        } else {
+                            launch(n);
+                        }
                     }
                 }
             }

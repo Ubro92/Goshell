@@ -53,6 +53,8 @@ pub enum Nav {
     Edit,
     /// Usato dalla libreria.
     Refresh,
+    /// Tasto Menu: opzioni della libreria.
+    Options,
 }
 
 const QUICK: [(&str, &str, bool); 10] = [
@@ -862,7 +864,7 @@ impl App {
             },
             Nav::PrevTab => return self.set_tab(self.tab + ui::TABS.len() - 1),
             Nav::NextTab => return self.set_tab(self.tab + 1),
-            Nav::Refresh => {}
+            Nav::Refresh | Nav::Options => {}
             Nav::Edit => {
                 if self.tab == 0 {
                     let s = if self.sub == Sub::Customize { Sub::None } else { Sub::Customize };
