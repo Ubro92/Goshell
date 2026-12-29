@@ -1,6 +1,8 @@
 //! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
 use crate::input;
+use crate::library::{self, data::Data, scan::Game};
+use crate::optiscaler;
 use crate::keys;
 use crate::lenovo::{self, Lenovo};
 use crate::lights::{self, Lights};
@@ -18,6 +20,10 @@ pub enum Effect {
     KeysAfterClose(Vec<VIRTUAL_KEY>),
     CheckUpdate,
     Library,
+    /// Installa o aggiorna OptiScaler: (gioco, cartella, nome del proxy).
+    OptiInstall(String, std::path::PathBuf, &'static str),
+    /// Chiede quale eseguibile avvia il gioco.
+    OptiFolder(String),
     /// Riavvia il programma come amministratore.
     Elevate,
     /// Invia le luci fra poco (il trascinamento genera molti eventi).
@@ -34,6 +40,8 @@ pub enum Sub {
     Keep { old: (u32, u32, u32), new: (u32, u32, u32), until: Instant },
     Customize,
     Map,
+    /// Scelta del gioco per OptiScaler.
+    OptiGame,
     /// Scelta dell'azione di un tasto posteriore.
     Back(usize),
     /// Scelta dell'azione di un tasto Legion o di una combo.
@@ -76,6 +84,12 @@ fn windows_mode() -> Item {
 
 /// Larghezza x altezza come la vede chi tiene lo schermo in orizzontale
 /// (il pannello della Legion Go è verticale).
+/// Ultime due parti di un percorso: basta a riconoscere la cartella.
+fn tail(p: &std::path::Path) -> String {
+    let parts: Vec<String> = p.iter().map(|x| x.to_string_lossy().into_owned()).collect();
+    parts[parts.len().saturating_sub(2)..].join("\\")
+}
+
 fn size_label(w: u32, h: u32) -> String {
     format!("{} × {}", w.max(h), w.min(h))
 }
@@ -101,6 +115,14 @@ pub struct App {
     pub controls: lights::Controls,
     /// Colore puntato nella scelta di "I miei".
     mine_cursor: usize,
+    /// Giochi fra cui scegliere nella scheda OptiScaler e quello scelto.
+    opti_games: Vec<Game>,
+    opti_game: usize,
+    opti_proxy: usize,
+    /// Cartella trovata per il gioco scelto e installazione presente.
+    opti_dir: Option<std::path::PathBuf>,
+    opti_installed: Option<optiscaler::Install>,
+    pub opti_busy: bool,
     /// Riga e scorrimento della mappatura, per ritrovarli dopo una scelta.
     map_at: (usize, f32),
 }
@@ -125,6 +147,12 @@ impl App {
             light: Default::default(),
             controls: Default::default(),
             mine_cursor: 0,
+            opti_games: vec![],
+            opti_game: 0,
+            opti_proxy: 0,
+            opti_dir: None,
+            opti_installed: None,
+            opti_busy: false,
             map_at: (0, 0.0),
         }
     }
@@ -146,6 +174,7 @@ impl App {
             Sub::Keep { .. } => "Schermo",
             Sub::Customize => "Personalizza Rapide",
             Sub::Map => "Mappatura tasti",
+            Sub::OptiGame => "Scegli il gioco",
             Sub::Back(i) => lights::BACK[i].0,
             Sub::Short(i) => keys::SHORTCUTS[i].1,
         }
@@ -272,6 +301,12 @@ impl App {
                 v.push(Item::new(Id::Keep, Kind::Button(String::new()), "Mantieni"));
                 v.push(Item::new(Id::Revert, Kind::Button(String::new()), "Ripristina"));
             }
+            Sub::OptiGame => {
+                for (n, g) in self.opti_games.iter().enumerate() {
+                    let mark = if n == self.opti_game { "✓" } else { "" };
+                    v.push(Item::new(Id::OptiPick(n), Kind::Button(mark.into()), g.name.clone()));
+                }
+            }
             Sub::Map => self.mapping(&mut v),
             Sub::Back(b) => {
                 let cur = self.back_action(b);
@@ -295,7 +330,8 @@ impl App {
                     }
                 }
                 1 => self.performance(&mut v),
-                3 => self.controller(&mut v),
+                3 => self.optiscaler(&mut v),
+                4 => self.controller(&mut v),
                 2 => {
                     self.quick_item("bri", &mut v);
                     self.quick_item("res", &mut v);
@@ -347,6 +383,60 @@ impl App {
             if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
             if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
         ));
+    }
+
+    fn optiscaler(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
+        v.push(Item::info("Non usarlo nei giochi online", "Aggiunge file al gioco: gli anti-cheat possono punirlo"));
+        let Some(g) = self.opti_games.get(self.opti_game) else {
+            v.push(Item::info("Nessun gioco trovato", "Apri una volta la libreria per cercarli"));
+            return;
+        };
+        v.push(Item::new(Id::OptiGame, Kind::Button("›".into()), g.name.clone()).desc("Gioco: premi per cambiare").icon(ic::GAMES));
+        match &self.opti_dir {
+            Some(d) => v.push(Item::new(Id::OptiFolder, Kind::Button("›".into()), "Cartella del gioco").desc(tail(d)).icon(ic::EDIT)),
+            None => v.push(Item::new(Id::OptiFolder, Kind::Button("›".into()), "Scegli l'eseguibile del gioco").desc("Non riesco a trovarlo da solo").icon(ic::EDIT)),
+        }
+        v.push(Item::header(match &self.opti_installed {
+            Some(i) => format!("Installato: {}", i.version),
+            None => "Non installato".into(),
+        }));
+        if self.opti_busy {
+            v.push(Item::info("Attendi…", "Scarico e copio OptiScaler"));
+            return;
+        }
+        v.push(Item::new(Id::OptiProxy, Kind::Seg { options: optiscaler::PROXIES.to_vec(), sel: Some(self.opti_proxy) }, "File proxy").icon(ic::SETTINGS));
+        if self.opti_dir.is_none() {
+            return;
+        }
+        let label = if self.opti_installed.is_some() { "Aggiorna all'ultima versione" } else { "Installa l'ultima versione" };
+        v.push(Item::new(Id::OptiInstall, Kind::Button("›".into()), label).desc("Dalla pagina ufficiale su GitHub").icon(ic::SYNC));
+        if self.opti_installed.is_some() {
+            v.push(Item::new(Id::OptiRemove, Kind::Button(String::new()), "Rimuovi dal gioco").desc("Rimette i file di prima").icon(ic::CLOSE));
+            v.push(Item::info("Regolazioni nel gioco", "Il menu di OptiScaler si apre col tasto Ins"));
+        }
+    }
+
+    /// Elenco dei giochi (l'ultimo trovato dalla libreria), i più recenti per primi.
+    fn load_opti(&mut self) {
+        let data = Data::load();
+        let mut games = library::data::load_cache();
+        data.arrange(&mut games);
+        games.retain(|g| !data.hidden.contains(&g.id));
+        self.opti_games = games;
+        let last = self.settings.get("opti").map(str::to_string);
+        self.opti_game = self.opti_games.iter().position(|g| Some(&g.id) == last.as_ref()).unwrap_or(0);
+        self.opti_state();
+    }
+
+    /// Cartella e stato del gioco scelto: si leggono dal disco solo quando cambiano.
+    pub fn opti_state(&mut self) {
+        let g = self.opti_games.get(self.opti_game);
+        self.opti_installed = g.and_then(|g| optiscaler::installed(&g.id));
+        self.opti_dir = g.and_then(optiscaler::game_dir);
+        if let Some(i) = &self.opti_installed {
+            self.opti_proxy = optiscaler::PROXIES.iter().position(|p| *p == i.proxy).unwrap_or(0);
+        }
     }
 
     fn back_action(&self, b: usize) -> Option<usize> {
@@ -500,6 +590,9 @@ impl App {
         self.sub = Sub::None;
         self.focus = 0;
         self.scroll = 0.0;
+        if ui::TABS[self.tab].1 == "OptiScaler" {
+            self.load_opti();
+        }
         if ui::TABS[self.tab].1 == "Controller" {
             self.open_lights();
         }
@@ -665,6 +758,41 @@ impl App {
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
             Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
+            Id::OptiGame => {
+                self.set_sub(Sub::OptiGame);
+                self.focus = self.opti_game;
+            }
+            Id::OptiPick(n) => {
+                self.opti_game = n;
+                if let Some(g) = self.opti_games.get(n) {
+                    self.settings.set("opti", &g.id);
+                }
+                self.opti_proxy = 0;
+                self.opti_state();
+                self.set_sub(Sub::None);
+            }
+            Id::OptiFolder => {
+                if let Some(g) = self.opti_games.get(self.opti_game) {
+                    self.effects.push(Effect::OptiFolder(g.id.clone()));
+                }
+            }
+            Id::OptiInstall => {
+                if let (false, Some(g), Some(d)) = (self.opti_busy, self.opti_games.get(self.opti_game), &self.opti_dir) {
+                    self.opti_busy = true;
+                    self.effects.push(Effect::OptiInstall(g.id.clone(), d.clone(), optiscaler::PROXIES[self.opti_proxy]));
+                }
+            }
+            Id::OptiRemove => {
+                if let Some(g) = self.opti_games.get(self.opti_game) {
+                    let message = match optiscaler::remove(&g.id) {
+                        Ok(()) => "OptiScaler rimosso".to_string(),
+                        Err(e) => format!("Non rimosso: {e}"),
+                    };
+                    self.opti_state();
+                    self.say(message);
+                }
+            }
+            Id::OptiProxy => {}
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
             Id::LightMine => {
@@ -775,6 +903,7 @@ impl App {
         match id {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::OptiProxy => self.opti_proxy = i,
             Id::LightMine => {
                 self.mine_cursor = i;
                 // almeno un colore resta sempre scelto

@@ -10,6 +10,7 @@ mod keys;
 mod lenovo;
 mod library;
 mod lights;
+mod optiscaler;
 mod pad;
 mod settings;
 mod svg;
@@ -42,6 +43,7 @@ const WM_UPDATE: u32 = WM_APP + 2;
 const WM_SHOWDRAWER: u32 = WM_APP + 3;
 const WM_FOCUSLOST: u32 = WM_APP + 4;
 const WM_PADKEYS: u32 = WM_APP + 5;
+const WM_OPTI: u32 = WM_APP + 6;
 const TIMER_ANIM: usize = 5;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -122,6 +124,18 @@ fn run(e: Effect) {
         }
         Effect::CheckUpdate => check_update(),
         Effect::Library => open_library(),
+        Effect::OptiInstall(id, dir, proxy) => {
+            let main = MAIN.get().0 as isize;
+            std::thread::spawn(move || {
+                let result = Box::into_raw(Box::new(optiscaler::install(&id, &dir, proxy)));
+                unsafe {
+                    if PostMessageW(HWND(main as *mut c_void), WM_OPTI, WPARAM(0), LPARAM(result as isize)).is_err() {
+                        drop(Box::from_raw(result));
+                    }
+                }
+            });
+        }
+        Effect::OptiFolder(id) => choose_game_folder(&id),
         Effect::Elevate => elevate(),
         Effect::Lights => unsafe {
             SetTimer(MAIN.get(), TIMER_LIGHTS, 150, None);
@@ -136,6 +150,36 @@ fn run(e: Effect) {
 fn open_library() {
     let download = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("covers", true))).unwrap_or(true));
     shelf::open(download, drawer_hwnd());
+}
+
+fn choose_game_folder(id: &str) {
+    let Some(owner) = drawer_hwnd() else { return };
+    let Some(file) = shelf::pick_file(owner, "Eseguibile del gioco|*.exe") else { return };
+    let result = std::path::Path::new(&file).parent().map(|d| optiscaler::choose_dir(id, d));
+    with_app(|a| {
+        if let Some(Err(e)) = &result {
+            a.say(e.clone());
+        }
+        a.opti_state();
+        a.refresh();
+    });
+}
+
+fn opti_result(r: Result<String, String>) {
+    let text = match r {
+        Ok(v) => format!("OptiScaler {v} installato: vale dal prossimo avvio"),
+        Err(e) => format!("OptiScaler non installato: {e}"),
+    };
+    with_app(|a| a.opti_busy = false);
+    if drawer_hwnd().is_none() {
+        balloon(&text);
+    } else {
+        with_app(|a| {
+            a.opti_state();
+            a.say(text);
+            a.refresh();
+        });
+    }
 }
 
 /// Libreria e tendina restano aperte finché il fuoco è su una delle due.
@@ -751,6 +795,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
         }
         WM_SHOWDRAWER => show(),
+        WM_OPTI => opti_result(*Box::from_raw(lp.0 as *mut Result<String, String>)),
         WM_PADKEYS => pad_keys(lp.0 as u32, wp.0 as u32),
         WM_FOCUSLOST => focus_lost(),
         shelf::WM_GAMES => shelf::games_found(lp.0),

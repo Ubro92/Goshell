@@ -19,7 +19,7 @@ Un solo eseguibile portable.
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
-## Cosa fa la versione 0.5
+## Cosa fa la versione 0.6
 
 - **Rapide** (personalizzabile): libreria, CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
 - **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; TDP (SPL, SPPT, FPPT) entro i limiti del firmware; temperatura e ventola; ventola al massimo e ricarica fino all'80% se il firmware li espone.
@@ -27,16 +27,17 @@ Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferm
 - **Controller**: mappatura di Y1, Y2, Y3, M2, M3; azioni di Legion L/R e combo con Legion L; prova dei tasti; RGB (con colori netti ed effetto "I miei" sui colori scelti); vibrazione, touchpad, sospensione.
 - **Batterie**: disegno della Legion Go con le cariche di console e due controller.
 - **Sistema**: avvio con Windows, copertine, disattivazione Game Bar, `DeviceForm`, diagnostica, aggiornamento.
-- **Libreria**: a tutto schermo, giochi di Steam, Epic, Xbox, GOG, Ubisoft, EA e Rockstar. Y nasconde, X aggiorna, LB/RB cambia store.
+- **Libreria**: a tutto schermo, giochi di Steam, Epic, Xbox, GOG, Ubisoft, EA e Rockstar. Y (o tocco prolungato) apre il menu del gioco: preferito, categorie, rinomina, copertina da file, nascondi. Il tasto Menu apre le opzioni: dimensione e formato delle copertine, titoli, effetto, sfondo, ordine, aggiunta di un gioco, aggiornamento.
+- **OptiScaler**: installa, aggiorna e rimuove l'ultima versione ufficiale nel gioco scelto, rimettendo i file sostituiti. Rifiuta le cartelle con EasyAntiCheat o BattlEye.
 
-Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller, lettura dei tasti Legion e delle batterie, mappatura, effetto "I miei".
-Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, rimappatura di M1, profili per gioco, OptiScaler.
+Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller, lettura dei tasti Legion e delle batterie, mappatura, effetto "I miei", installazione di OptiScaler.
+Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, rimappatura di M1, profili per gioco, regolazioni di OptiScaler dal menu, GIF e copertine orizzontali nella libreria.
 Il menu non blocca i comandi del controller verso il gioco. L'effetto "I miei" è animato da Goshell (10 aggiornamenti al secondo), quindi si ferma se il programma è chiuso.
 
 ## Libreria e GameShelf
 
 Se il widget GameShelf è installato, Goshell ne legge (senza modificarli) titoli, nascosti, recenti, ordine,
-giochi aggiunti a mano e copertine. I dati di Goshell stanno in `library`, accanto all'eseguibile.
+giochi aggiunti a mano, categorie e copertine. I dati di Goshell stanno in `library`, accanto all'eseguibile.
 Le copertine mancanti si cercano su Steam inviando il titolo del gioco; si disattiva da **Sistema → Scarica le copertine**.
 Per usare un'immagine propria: `library\covers\<id>.custom.jpg` (per esempio `steam_620.custom.jpg`).
 

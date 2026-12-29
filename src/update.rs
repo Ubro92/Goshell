@@ -31,6 +31,10 @@ impl Drop for Handle {
 
 /// GET https. Restituisce (codice HTTP, corpo). I reindirizzamenti li segue WinHTTP.
 pub fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
+    get_max(url, MAX)
+}
+
+pub fn get_max(url: &str, max: usize) -> Result<(u32, Vec<u8>), String> {
     let rest = url.strip_prefix("https://").ok_or("indirizzo non https")?;
     let (host, path) = rest.split_once('/').ok_or("indirizzo non valido")?;
     let err = |_| "connessione non riuscita".to_string();
@@ -61,7 +65,7 @@ pub fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
                 break;
             }
             body.extend_from_slice(&chunk[..n as usize]);
-            if body.len() > MAX {
+            if body.len() > max {
                 return Err("file troppo grande".into());
             }
         }
@@ -83,7 +87,7 @@ fn version(s: &str) -> Option<(u32, u32, u32)> {
     Some((p.next()??, p.next()??, p.next()??))
 }
 
-fn sha256_hex(data: &[u8]) -> Option<String> {
+pub fn sha256_hex(data: &[u8]) -> Option<String> {
     let mut h = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut h) }.ok().ok()?;
     Some(h.iter().map(|b| format!("{b:02x}")).collect())

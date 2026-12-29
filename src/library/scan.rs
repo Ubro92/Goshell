@@ -105,13 +105,27 @@ fn vdf<'a>(text: &'a str, key: &'a str) -> impl Iterator<Item = String> + 'a {
     })
 }
 
-fn steam(out: &mut Vec<Game>) {
-    let Some(root) = steam_root() else { return };
+fn steam_libraries() -> Vec<PathBuf> {
+    let Some(root) = steam_root() else { return vec![] };
     let mut libs = vec![root.clone()];
     if let Ok(t) = std::fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
         libs.extend(vdf(&t, "path").map(PathBuf::from));
     }
-    for lib in libs {
+    libs
+}
+
+/// Cartella in cui è installato un gioco di Steam.
+pub fn steam_install_dir(app: &str) -> Option<PathBuf> {
+    steam_libraries().into_iter().find_map(|lib| {
+        let apps = lib.join("steamapps");
+        let t = std::fs::read_to_string(apps.join(format!("appmanifest_{app}.acf"))).ok()?;
+        let name = vdf(&t, "installdir").next()?;
+        Some(apps.join("common").join(name)).filter(|p| p.is_dir())
+    })
+}
+
+fn steam(out: &mut Vec<Game>) {
+    for lib in steam_libraries() {
         for f in files(lib.join("steamapps")) {
             let n = file_name(&f);
             if !n.starts_with("appmanifest_") || !n.ends_with(".acf") {

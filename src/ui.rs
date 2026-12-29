@@ -57,6 +57,12 @@ pub enum Id {
     Legion,
     Short(usize),
     PickShort(usize),
+    OptiGame,
+    OptiPick(usize),
+    OptiProxy,
+    OptiInstall,
+    OptiRemove,
+    OptiFolder,
 }
 
 pub enum Kind {
@@ -147,8 +153,8 @@ pub struct Layout {
     pub max_scroll: f32,
 }
 
-pub const TABS: [(Icon, &str); 5] =
-    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::GAMES, "Controller"), (ic::SETTINGS, "Sistema")];
+pub const TABS: [(Icon, &str); 6] =
+    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::SPARKLE, "OptiScaler"), (ic::GAMES, "Controller"), (ic::SETTINGS, "Sistema")];
 
 pub struct Theme {
     pub bg: Color,

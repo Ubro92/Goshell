@@ -345,8 +345,7 @@ fn breathing() {
 }
 
 /// Finestra di Windows per scegliere un file.
-fn pick_file(filter: &str) -> Option<String> {
-    let owner = window()?;
+pub fn pick_file(owner: HWND, filter: &str) -> Option<String> {
     let filter: Vec<u16> = filter.encode_utf16().chain([0, 0]).collect();
     let filter: Vec<u16> = filter.into_iter().map(|c| if c == b'|' as u16 { 0 } else { c }).collect();
     let mut buf = [0u16; 1024];
@@ -383,7 +382,7 @@ fn set_cover(id: &str, file: Option<&str>) -> bool {
 }
 
 fn add_game() {
-    let Some(path) = pick_file("Programmi e collegamenti|*.exe;*.lnk;*.bat;*.url") else { return };
+    let Some(path) = window().and_then(|w| pick_file(w, "Programmi e collegamenti|*.exe;*.lnk;*.bat;*.url")) else { return };
     with(|l| {
         let name = Path::new(&path).file_stem().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         let id = format!("manual:{:x}", data::ticks());
@@ -413,7 +412,7 @@ fn act(a: Act) {
             }
         }
         Act::Cover => {
-            if let Some(file) = pick_file("Immagini|*.jpg;*.jpeg;*.png") {
+            if let Some(file) = window().and_then(|w| pick_file(w, "Immagini|*.jpg;*.jpeg;*.png")) {
                 let ok = set_cover(&id, Some(&file));
                 with(|l| {
                     l.images.clear();
