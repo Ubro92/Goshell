@@ -979,6 +979,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_FOCUSLOST => focus_lost(),
         shelf::WM_GAMES => shelf::games_found(lp.0),
         shelf::WM_COVERS => shelf::covers_arrived(),
+        shelf::WM_ONLINE => shelf::online_found(lp.0),
         WM_TRAY => match lp.0 as u32 {
             WM_LBUTTONUP => ui_command(role::SHOW_MENU),
             WM_RBUTTONUP => tray_menu(hwnd),

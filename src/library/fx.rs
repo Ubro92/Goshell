@@ -9,6 +9,54 @@ pub const EFFECTS: [(&str, &str); 15] = [
     ("lightning", "Fulmini"), ("wind", "Vento"), ("snow", "Neve"), ("cherry", "Ciliegio"), ("fireworks", "Fuochi d'artificio"),
 ];
 
+pub const FIRE: [(&str, &str); 5] = [("fire", "Fuoco"), ("blue", "Blu"), ("ice", "Ghiaccio"), ("green", "Verde"), ("violet", "Viola")];
+pub const SMOKE: [(&str, &str); 2] = [("soot", "Nero"), ("flame", "Come le fiamme")];
+
+/// Scelte per singolo gioco, come `FxLevel`, `FxFlip` e `FxOpt` di GameShelf.
+#[derive(Clone, PartialEq)]
+pub struct Opt {
+    /// Intensità in percentuale.
+    pub level: u32,
+    pub flip: bool,
+    /// Voce di `FIRE` o un colore `#RRGGBB`.
+    pub fire: String,
+    /// Voce di `SMOKE` o un colore `#RRGGBB`.
+    pub smoke: String,
+}
+
+impl Default for Opt {
+    fn default() -> Self {
+        Opt { level: 100, flip: false, fire: "fire".into(), smoke: "soot".into() }
+    }
+}
+
+fn hex(s: &str) -> Option<(u8, u8, u8)> {
+    let v = u32::from_str_radix(s.strip_prefix('#')?, 16).ok().filter(|_| s.len() == 7)?;
+    Some(((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+/// Colore di base delle fiamme.
+fn flame(name: &str) -> (u8, u8, u8) {
+    hex(name).unwrap_or(match name {
+        "blue" => (30, 95, 255),
+        "ice" => (45, 200, 255),
+        "green" => (50, 230, 70),
+        "violet" => (135, 50, 255),
+        _ => (255, 90, 12),
+    })
+}
+
+/// Mescola con il bianco (k = 1 bianco).
+fn light((r, g, b): (u8, u8, u8), k: f32) -> (u8, u8, u8) {
+    let m = |c: u8| (c as f32 + (255.0 - c as f32) * k) as u8;
+    (m(r), m(g), m(b))
+}
+
+fn dark((r, g, b): (u8, u8, u8), k: f32) -> (u8, u8, u8) {
+    let m = |c: u8| (c as f32 * k) as u8;
+    (m(r), m(g), m(b))
+}
+
 pub fn find(tag: &str) -> Option<usize> {
     EFFECTS.iter().position(|e| e.0 == tag)
 }
@@ -50,12 +98,21 @@ pub fn sway(kind: &str, t: f32, width: f32) -> f32 {
 }
 
 /// Disegna l'effetto dentro `q` (il ritaglio lo fa chi chiama).
-pub fn paint(cv: &Canvas, kind: &str, q: Rect, t: f32) {
+pub fn paint(cv: &Canvas, kind: &str, q: Rect, t: f32, o: &Opt) {
+    let level = o.level.clamp(20, 200) as f32 / 100.0;
+    cv.gain(level.min(1.0));
+    cv.mirrored(o.flip.then_some(q.x + q.w / 2.0));
+    draw(cv, kind, q, t, level.max(1.0), o);
+    cv.mirrored(None);
+    cv.gain(1.0);
+}
+
+fn draw(cv: &Canvas, kind: &str, q: Rect, t: f32, more: f32, o: &Opt) {
     let (x, y, w, h) = (q.x, q.y, q.w, q.h);
     let m = w.min(h);
     // stessa densità di elementi nei tre formati
     let area = (w * h / 60_000.0).clamp(0.5, 2.5);
-    let n = |base: f32| (base * area).round() as u32;
+    let n = |base: f32| (base * area * more).round() as u32;
     let soft = |cx: f32, cy: f32, rx: f32, ry: f32, al: f32, c: (u8, u8, u8)| {
         cv.glow(cx, cy, rx.max(1.0), ry.max(1.0), al, &[(0.0, a(1.0, c)), (0.55, a(0.6, c)), (1.0, a(0.0, c))]);
     };
@@ -168,28 +225,34 @@ pub fn paint(cv: &Canvas, kind: &str, q: Rect, t: f32) {
             }
         }
         "embers" => {
-            cv.ramp(q, -90.0, 1.0, &[(0.0, a(0.45, (150, 25, 0))), (0.45, a(0.22, (110, 20, 0))), (0.85, a(0.0, (60, 8, 0))), (1.0, a(0.0, (60, 8, 0)))]);
+            let base = flame(&o.fire);
+            let (deep, hot) = (dark(base, 0.55), light(base, 0.55));
+            let smoke = match o.smoke.as_str() {
+                "flame" => dark(base, 0.3),
+                s => hex(s).unwrap_or((24, 12, 10)),
+            };
+            cv.ramp(q, -90.0, 1.0, &[(0.0, a(0.45, deep)), (0.45, a(0.22, dark(deep, 0.75))), (0.85, a(0.0, dark(deep, 0.4))), (1.0, a(0.0, dark(deep, 0.4)))]);
             // fumo scuro che sale
             for i in 0..n(7.0) {
                 let p = (t / (3.5 + 3.0 * r(i, 1)) + r(i, 2)) % 1.0;
                 let size = w * (0.15 + 0.2 * p);
-                soft(x + w * (0.1 + 0.8 * r(i, 3)), y + h * (0.9 - 0.6 * p), size, size * 0.75, 0.38 * (p * 4.0).min(1.0) * (1.0 - p), (24, 12, 10));
+                soft(x + w * (0.1 + 0.8 * r(i, 3)), y + h * (0.9 - 0.6 * p), size, size * 0.75, 0.38 * (p * 4.0).min(1.0) * (1.0 - p), smoke);
             }
             // lingue di fuoco: ellissi che guizzano sul fondo
             let fire = h * if w > h { 0.34 } else { 0.24 };
             for i in 0..11 {
                 let flick = 0.65 + 0.35 * (t * (5.0 + 4.0 * r(i, 1)) + 6.0 * r(i, 2)).sin();
                 let cx = x + w * (i as f32 + 0.5) / 11.0 + (t * 2.0 + i as f32).sin() * 4.0;
-                soft(cx, y + h, w * 0.11, fire * flick * (0.7 + 0.6 * r(i, 3)), 0.6, (255, 90, 12));
-                soft(cx, y + h, w * 0.06, fire * flick * 0.55, 0.7, (255, 200, 80));
+                soft(cx, y + h, w * 0.11, fire * flick * (0.7 + 0.6 * r(i, 3)), 0.6, base);
+                soft(cx, y + h, w * 0.06, fire * flick * 0.55, 0.7, hot);
             }
             for i in 0..n(30.0) {
                 let p = (t / (2.2 + 4.0 * r(i, 4)) + r(i, 5)) % 1.0;
                 let px = x + w * r(i, 6) + (t * 1.5 + 6.0 * r(i, 7)).sin() * 10.0 * p;
                 let py = y + h * (0.98 - p * (0.35 + 0.5 * r(i, 8)));
                 let al = (p * 8.0).min(1.0) * (1.0 - p);
-                cv.disc(px, py, 3.2, a(al * 0.3, (255, 120, 20)));
-                cv.disc(px, py, 1.3, a(al, (255, 214, 100)));
+                cv.disc(px, py, 3.2, a(al * 0.3, base));
+                cv.disc(px, py, 1.3, a(al, hot));
             }
         }
         "flare" => {

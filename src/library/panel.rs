@@ -7,6 +7,10 @@ use super::scan::{self, Game};
 pub enum Purpose {
     Rename,
     Category,
+    Target,
+    Args,
+    Url,
+    Key,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -15,6 +19,8 @@ pub enum Page {
     Options,
     Categories,
     Sources,
+    Edit,
+    Online,
     Text(Purpose),
 }
 
@@ -47,6 +53,21 @@ pub enum Act {
     Refresh,
     Confirm,
     Keyboard,
+    Level,
+    Flip,
+    Fire,
+    Smoke,
+    Gif,
+    Online,
+    OnlineUse,
+    Key,
+    Edit,
+    EditTarget,
+    EditFile,
+    EditArgs,
+    AddUrl,
+    Backup,
+    Restore,
 }
 
 /// (voce, valore a destra, azione)
@@ -98,22 +119,68 @@ pub fn cycle_game(d: &mut Data, id: &str, step: i32) {
     }
 }
 
+/// Regola un'opzione dell'effetto del gioco.
+pub fn cycle_opt(d: &mut Data, id: &str, a: Act, step: i32) {
+    let o = d.opts.entry(id.into()).or_default();
+    let next = |list: &[(&str, &str)], now: &str| {
+        let i = list.iter().position(|x| x.0 == now).unwrap_or(0) as i32;
+        list[(i + step).rem_euclid(list.len() as i32) as usize].0.to_string()
+    };
+    match a {
+        Act::Level => o.level = (o.level as i32 + 25 * step).clamp(25, 200) as u32,
+        Act::Flip => o.flip = !o.flip,
+        Act::Fire => o.fire = next(&fx::FIRE, &o.fire),
+        Act::Smoke => o.smoke = next(&fx::SMOKE, &o.smoke),
+        _ => {}
+    }
+}
+
+/// La fine di un testo lungo.
+fn short(t: &str) -> String {
+    let n = t.chars().count();
+    if n <= 18 {
+        t.into()
+    } else {
+        format!("…{}", t.chars().skip(n - 17).collect::<String>())
+    }
+}
+
 pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
     let row = |label: &str, value: &str, a: Act| (label.to_string(), value.to_string(), a);
     let yes = |v: bool| if v { "Sì" } else { "No" };
     match p.page {
         Page::Game => {
             let Some(g) = game else { return vec![row("Chiudi", "", Act::Close)] };
+            let own = d.effects.get(&g.id).copied();
+            let kind = fx::EFFECTS[own.unwrap_or(d.look.effect)].0;
+            let pick = |list: &[(&str, &str)], v: &str| format!("‹ {} ›", list.iter().find(|x| x.0 == v).map_or("Personalizzato", |x| x.1));
             let mut out = vec![
                 row("Gioca", "", Act::Play),
                 row("Preferito", yes(d.favorites.contains(&g.id)), Act::Favorite),
-                row("Effetto", &d.effects.get(&g.id).map_or("‹ Come tutti ›".into(), |&n| format!("‹ {} ›", fx::EFFECTS[n].1)), Act::GameEffect),
+                row("Effetto", &own.map_or("‹ Come tutti ›".into(), |n| format!("‹ {} ›", fx::EFFECTS[n].1)), Act::GameEffect),
+            ];
+            if !matches!(kind, "none" | "glow") {
+                let o = d.opts.get(&g.id).cloned().unwrap_or_default();
+                out.push(row("Intensità", &format!("‹ {}% ›", o.level), Act::Level));
+                out.push(row("Specchia l'effetto", yes(o.flip), Act::Flip));
+                if kind == "embers" {
+                    out.push(row("Colore fiamme", &pick(&fx::FIRE, &o.fire), Act::Fire));
+                    out.push(row("Colore fumo", &pick(&fx::SMOKE, &o.smoke), Act::Smoke));
+                }
+            }
+            let gif = d.gif(&g.id, d.look.shape).is_some();
+            out.extend([
+                row("Cerca copertina online", "SteamGridDB ›", Act::Online),
+                row("Copertina da file", "›", Act::Cover),
+                row("GIF animata", if gif { "Togli" } else { "da file ›" }, Act::Gif),
+                row("Copertina automatica", "", Act::CoverReset),
                 row("Categorie", "›", Act::Categories),
                 row("Rinomina", "›", Act::Rename),
-                row("Cambia copertina", "da file ›", Act::Cover),
-                row("Copertina automatica", "", Act::CoverReset),
-                row(if d.hidden.contains(&g.id) { "Mostra di nuovo" } else { "Nascondi" }, "", Act::Hide),
-            ];
+            ]);
+            if g.source == "manual" {
+                out.push(row("Modifica avvio", "›", Act::Edit));
+            }
+            out.push(row(if d.hidden.contains(&g.id) { "Mostra di nuovo" } else { "Nascondi" }, "", Act::Hide));
             if g.source == "manual" {
                 out.push(row("Rimuovi dalla libreria", "", Act::Remove));
             }
@@ -132,6 +199,10 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
                 row("Immagine di sfondo", "scegli ›", Act::Wallpaper),
                 row("Ordine", if d.alpha { "Alfabetico" } else { "Ultimi giocati" }, Act::Sort),
                 row("Aggiungi un gioco", "›", Act::Add),
+                row("Aggiungi da indirizzo", "›", Act::AddUrl),
+                row("Chiave SteamGridDB", "›", Act::Key),
+                row("Salva backup", "›", Act::Backup),
+                row("Ripristina backup", "›", Act::Restore),
                 row("Cerca di nuovo i giochi", "", Act::Refresh),
                 row("Chiudi", "", Act::Close),
             ]
@@ -150,6 +221,15 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
             out
         }
         Page::Sources => scan::SOURCES.iter().enumerate().map(|(i, (id, name))| row(name, yes(!d.off.contains(*id)), Act::Source(i))).collect(),
+        Page::Edit => {
+            let Some(g) = game else { return vec![row("Chiudi", "", Act::Close)] };
+            vec![
+                row("Programma o indirizzo", &short(&g.target), Act::EditTarget),
+                row("Scegli il programma", "da file ›", Act::EditFile),
+                row("Argomenti", &short(&g.args), Act::EditArgs),
+            ]
+        }
+        Page::Online => vec![row("Usa questa copertina", "A", Act::OnlineUse)],
         Page::Text(_) => vec![row("Conferma", "Invio", Act::Confirm), row("Tastiera a schermo", "", Act::Keyboard)],
     }
 }

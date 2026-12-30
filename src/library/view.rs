@@ -2,6 +2,8 @@
 use super::covers;
 use super::data::{self, Data};
 use super::fx;
+use super::gif::Gif;
+use super::sgdb;
 use super::panel::{self, Act, Panel};
 use super::scan::{self, Game};
 use crate::app::Nav;
@@ -29,6 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Arrivati dal lavoro in secondo piano.
 pub const WM_GAMES: u32 = WM_APP + 10;
 pub const WM_COVERS: u32 = WM_APP + 11;
+/// Risposta di SteamGridDB.
+pub const WM_ONLINE: u32 = WM_APP + 12;
 
 const HIDDEN: &str = "hidden";
 const FAVORITES: &str = "fav";
@@ -74,6 +78,14 @@ struct Library {
     wall: crate::wallpaper::Cache,
     /// Dove si trova la copertina animata (in DIP): a ogni passo si ridisegna solo quella.
     animated: Option<Rect>,
+    /// GIF della copertina scelta (chiave: id e file).
+    gif: Option<(String, Option<Gif>)>,
+    /// Copertine trovate online per il gioco del pannello, e quella mostrata.
+    online: Vec<sgdb::Choice>,
+    online_at: usize,
+    online_note: String,
+    /// Anteprima già letta (file e immagine): il pannello si ridisegna anche durante le animazioni.
+    preview: Option<(std::path::PathBuf, ID2D1Bitmap)>,
 }
 
 thread_local! {
@@ -170,6 +182,7 @@ pub fn open(download: bool, drawer: Option<HWND>) {
             hwnd, canvas, theme: ui::Theme::new(light, sys::accent(light)), data, shown: Data::shown(), games,
             filter: "all".into(), focus: 0, scroll: 0.0, follow: false, columns: 1, images: HashMap::new(),
             tiles: vec![], chips: vec![], max_scroll: 0.0, download, previous, panel: None, rows: vec![], hints: vec![], start: Instant::now(), wall: Default::default(), animated: None,
+            gif: None, online: vec![], online_at: 0, online_note: String::new(), preview: None,
         };
         LIB.with(|l| *l.borrow_mut() = Some(library));
         // ~30 fotogrammi al secondo, e solo se c'è qualcosa da animare
@@ -475,6 +488,36 @@ fn act(a: Act) {
             });
         }
         Act::Wallpaper => pick_wallpaper(),
+        Act::Gif => {
+            let has = with(|l| l.data.gif(&id, l.data.look.shape).is_some()).unwrap_or(false);
+            let file = if has { None } else { window().and_then(|w| pick_file(w, "GIF animate|*.gif")) };
+            if has || file.is_some() {
+                with(|l| {
+                    l.data.gifs.insert(id.clone(), file.unwrap_or_default());
+                    l.gif = None;
+                    l.save();
+                });
+            }
+        }
+        Act::Online => search_online(&id),
+        Act::OnlineUse => use_online(&id),
+        Act::EditFile => {
+            if let Some(file) = window().and_then(|w| pick_file(w, "Programmi e collegamenti|*.exe;*.lnk;*.bat;*.url")) {
+                with(|l| edit_game(l, &id, |g| {
+                    g.work_dir = Path::new(&file).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    g.target = file;
+                    g.kind = "exe".into();
+                }));
+            }
+        }
+        Act::Backup => {
+            with(|l| l.panel = None);
+            backup();
+        }
+        Act::Restore => {
+            with(|l| l.panel = None);
+            restore();
+        }
         Act::Add => {
             with(|l| l.panel = None);
             add_game();
@@ -555,6 +598,26 @@ fn apply(l: &mut Library, a: Act, id: &str) {
                     }
                     l.panel = Some(Panel::new(panel::Page::Categories, id));
                 }
+                panel::Page::Text(panel::Purpose::Target) if !text.is_empty() => {
+                    edit_game(l, id, |g| {
+                        g.kind = if text.contains("://") { "uri".into() } else { "exe".into() };
+                        g.target = text;
+                    });
+                }
+                panel::Page::Text(panel::Purpose::Args) => edit_game(l, id, |g| g.args = text),
+                panel::Page::Text(panel::Purpose::Url) if text.contains(':') => {
+                    let new = format!("manual:{:x}", data::ticks());
+                    let name = text.split("://").last().unwrap_or(&text).trim_end_matches('/').to_string();
+                    let game = Game { id: new.clone(), name, source: "manual".into(), kind: "uri".into(), target: text, ..Default::default() };
+                    l.data.own_manual.push(game.clone());
+                    l.data.manual.push(game.clone());
+                    l.games.push(game);
+                    l.set_filter("all".into());
+                    l.changed(&new);
+                }
+                panel::Page::Text(panel::Purpose::Key) if !text.is_empty() => {
+                    crate::settings::Settings::load().set("sgdb", text);
+                }
                 _ => {}
             }
         }
@@ -568,6 +631,22 @@ fn apply(l: &mut Library, a: Act, id: &str) {
             l.save();
         }
         Act::Sources => l.panel = Some(Panel::new(panel::Page::Sources, id)),
+        Act::Level | Act::Flip | Act::Fire | Act::Smoke => {
+            panel::cycle_opt(&mut l.data, id, a, 1);
+            l.save();
+        }
+        Act::Edit => l.panel = Some(Panel::new(panel::Page::Edit, id)),
+        Act::EditTarget | Act::EditArgs => {
+            let g = l.games.iter().find(|g| g.id == id);
+            let (purpose, now) = if a == Act::EditTarget {
+                (panel::Purpose::Target, g.map(|g| g.target.clone()))
+            } else {
+                (panel::Purpose::Args, g.map(|g| g.args.clone()))
+            };
+            l.panel = Some(Panel::text(id, purpose, &now.unwrap_or_default()));
+        }
+        Act::AddUrl => l.panel = Some(Panel::text(id, panel::Purpose::Url, "")),
+        Act::Key => l.panel = Some(Panel::text(id, panel::Purpose::Key, "")),
         Act::Source(i) => {
             if let Some((source, _)) = scan::SOURCES.get(i) {
                 if !l.data.off.remove(*source) {
@@ -594,6 +673,208 @@ fn change_look(l: &mut Library, a: Act, step: i32) {
     l.save();
 }
 
+/// Salva le modifiche a un gioco aggiunto a mano.
+fn edit_game(l: &mut Library, id: &str, change: impl FnOnce(&mut Game)) {
+    let Some(g) = l.games.iter_mut().find(|g| g.id == id) else { return };
+    change(g);
+    let g = g.clone();
+    for list in [&mut l.data.own_manual, &mut l.data.manual] {
+        list.retain(|x| x.id != g.id);
+        list.push(g.clone());
+    }
+    l.panel = Some(Panel::new(panel::Page::Edit, id));
+    l.save();
+}
+
+/// La chiave scritta qui, altrimenti quella di GameShelf.
+fn sgdb_key(l: &Library) -> String {
+    let own = crate::settings::Settings::load().get("sgdb").map(str::to_string);
+    own.unwrap_or_else(|| l.data.gameshelf_key.clone())
+}
+
+type Found = (String, Result<Vec<sgdb::Choice>, String>);
+
+fn search_online(id: &str) {
+    let job = with(|l| {
+        let key = sgdb_key(l);
+        if key.is_empty() {
+            l.panel = Some(Panel::text(id, panel::Purpose::Key, ""));
+            return None;
+        }
+        let g = l.games.iter().find(|g| g.id == id)?.clone();
+        l.panel = Some(Panel::new(panel::Page::Online, id));
+        l.online.clear();
+        l.online_at = 0;
+        l.online_note = "Cerco…".into();
+        Some((key, g, l.data.look.shape))
+    })
+    .flatten();
+    let Some((key, g, shape)) = job else { return };
+    let main = crate::MAIN.get().0 as isize;
+    std::thread::spawn(move || {
+        let found: *mut Found = Box::into_raw(Box::new((g.id.clone(), sgdb::search(&key, &g, shape))));
+        if !post(main, WM_ONLINE, found as isize) {
+            drop(unsafe { Box::from_raw(found) });
+        }
+    });
+}
+
+pub fn online_found(value: isize) {
+    let (id, result) = *unsafe { Box::from_raw(value as *mut Found) };
+    with(|l| {
+        if !l.panel.as_ref().is_some_and(|p| p.page == panel::Page::Online && p.game == id) {
+            return;
+        }
+        match result {
+            Ok(list) => {
+                l.online_note = if list.is_empty() { "Nessuna copertina trovata".into() } else { String::new() };
+                l.online = list;
+                preview(l);
+            }
+            Err(e) => l.online_note = e,
+        }
+    });
+    redraw();
+}
+
+fn preview_file(url: &str) -> std::path::PathBuf {
+    let name: String = url.rsplit('/').next().unwrap_or("").chars().filter(char::is_ascii_alphanumeric).collect();
+    data::dir().join("previews").join(name + ".img")
+}
+
+/// Scarica in secondo piano l'anteprima mostrata, se manca.
+fn preview(l: &Library) {
+    let Some((_, thumb)) = l.online.get(l.online_at).cloned() else { return };
+    let file = preview_file(&thumb);
+    if file.is_file() {
+        return;
+    }
+    let main = crate::MAIN.get().0 as isize;
+    std::thread::spawn(move || {
+        if let Ok((200, body)) = crate::update::get_max(&thumb, 8 << 20) {
+            let _ = std::fs::create_dir_all(data::dir().join("previews"));
+            if std::fs::write(file, body).is_ok() {
+                post(main, WM_COVERS, 0);
+            }
+        }
+    });
+}
+
+/// Scarica la copertina scelta e la mette al posto di quella attuale.
+fn use_online(id: &str) {
+    let Some(Some(url)) = with(|l| l.online.get(l.online_at).map(|c| c.0.clone())) else { return };
+    with(|l| l.online_note = "Scarico…".into());
+    let done = crate::update::get_max(&url, 20 << 20).ok().filter(|r| r.0 == 200).is_some_and(|(_, body)| {
+        let file = data::dir().join("covers").join(if url.ends_with(".png") { "online.png" } else { "online.jpg" });
+        let _ = std::fs::create_dir_all(data::dir().join("covers"));
+        let ok = std::fs::write(&file, body).is_ok() && set_cover(id, file.to_str());
+        let _ = std::fs::remove_file(file);
+        ok
+    });
+    let _ = std::fs::remove_dir_all(data::dir().join("previews"));
+    with(|l| {
+        if done {
+            l.images.clear();
+            l.panel = None;
+        } else {
+            l.online_note = "Scaricamento non riuscito".into();
+        }
+    });
+}
+
+/// Finestra di Windows per scegliere dove salvare.
+fn save_file(owner: HWND, name: &str) -> Option<String> {
+    let filter: Vec<u16> = "Backup Goshell\0*.json\0\0".encode_utf16().collect();
+    let mut buf = [0u16; 1024];
+    for (i, c) in name.encode_utf16().enumerate() {
+        buf[i] = c;
+    }
+    let mut o = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrDefExt: w!("json"),
+        Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        ..Default::default()
+    };
+    MODAL.store(true, Ordering::SeqCst);
+    let ok = unsafe { GetSaveFileNameW(&mut o) }.as_bool();
+    MODAL.store(false, Ordering::SeqCst);
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (ok && end > 0).then(|| String::from_utf16_lossy(&buf[..end]))
+}
+
+/// Cartella delle copertine che accompagna un backup.
+fn backup_covers(file: &Path) -> std::path::PathBuf {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    file.with_file_name(stem + "_copertine")
+}
+
+/// Copia le copertine scelte a mano (non quelle scaricate, che tornano da sole).
+fn copy_covers(from: &Path, to: &Path) {
+    let _ = std::fs::create_dir_all(to);
+    for e in std::fs::read_dir(from).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if [".custom.png", ".custom.jpg", ".wide.png", ".wide.jpg"].iter().any(|s| name.ends_with(s)) {
+            let _ = std::fs::copy(e.path(), to.join(name));
+        }
+    }
+}
+
+fn backup() {
+    with(|l| l.save());
+    let Some(file) = window().and_then(|w| save_file(w, "goshell-backup.json")) else { return };
+    if std::fs::copy(data::dir().join("user.json"), &file).is_ok() {
+        copy_covers(&data::dir().join("covers"), &backup_covers(Path::new(&file)));
+    }
+}
+
+fn restore() {
+    let Some(file) = window().and_then(|w| pick_file(w, "Backup Goshell|*.json")) else { return };
+    // solo un file che somiglia a un backup
+    if !scan::json(Path::new(&file)).is_some_and(|v| v["look"].is_object()) {
+        return;
+    }
+    if std::fs::copy(&file, data::dir().join("user.json")).is_err() {
+        return;
+    }
+    copy_covers(&backup_covers(Path::new(&file)), &data::dir().join("covers"));
+    with(|l| {
+        let background = l.data.look.background;
+        l.data = Data::load();
+        l.data.look.background = background;
+        l.shown = Data::shown();
+        l.games = data::load_cache();
+        l.data.arrange(&mut l.games);
+        l.images.clear();
+        l.set_filter("all".into());
+    });
+}
+
+/// Testo copiato negli appunti.
+fn clipboard(owner: HWND) -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        OpenClipboard(owner).ok()?;
+        let text = GetClipboardData(13 /* CF_UNICODETEXT */).ok().and_then(|h| {
+            let h = HGLOBAL(h.0);
+            let p = GlobalLock(h) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let all = std::slice::from_raw_parts(p, GlobalSize(h) / 2);
+            let text = String::from_utf16_lossy(&all[..all.iter().position(|&c| c == 0).unwrap_or(all.len())]);
+            let _ = GlobalUnlock(h);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
 /// Righe del pannello aperto.
 fn rows(l: &Library) -> Vec<panel::Row> {
     let Some(p) = &l.panel else { return vec![] };
@@ -616,6 +897,13 @@ fn panel_nav(n: Nav) {
                 let step = if matches!(n, Nav::Left) { -1 } else { 1 };
                 if look_key(a) {
                     change_look(l, a, step);
+                } else if matches!(a, Act::Level | Act::Flip | Act::Fire | Act::Smoke) {
+                    let id = p.game.clone();
+                    panel::cycle_opt(&mut l.data, &id, a, step);
+                    l.save();
+                } else if p.page == panel::Page::Online && !l.online.is_empty() {
+                    l.online_at = (l.online_at as i32 + step).rem_euclid(l.online.len() as i32) as usize;
+                    preview(l);
                 } else if a == Act::GameEffect {
                     let id = p.game.clone();
                     panel::cycle_game(&mut l.data, &id, step);
@@ -628,6 +916,8 @@ fn panel_nav(n: Nav) {
                     panel::Page::Categories | panel::Page::Text(panel::Purpose::Rename) => Some(Panel::new(panel::Page::Game, &p.game)),
                     panel::Page::Text(panel::Purpose::Category) => Some(Panel::new(panel::Page::Categories, &p.game)),
                     panel::Page::Sources => Some(Panel::new(panel::Page::Options, &p.game)),
+                    panel::Page::Edit | panel::Page::Online => Some(Panel::new(panel::Page::Game, &p.game)),
+                    panel::Page::Text(panel::Purpose::Target | panel::Purpose::Args) => Some(Panel::new(panel::Page::Edit, &p.game)),
                     _ => None,
                 };
             }
@@ -878,7 +1168,16 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
                 cv.stroke(Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d), 10.0 + d, glow, 3.0);
             }
         }
-        if selected && !matches!(kind, "none" | "glow") {
+        let gif_path = if selected { l.data.gif(&g.id, look.shape).map(|p| (format!("{}|{p}", g.id), p.to_string())) } else { None };
+        if let Some((key, path)) = &gif_path {
+            if l.gif.as_ref().is_none_or(|x| &x.0 != key) {
+                l.gif = Some((key.clone(), Gif::open(Path::new(path))));
+            }
+        } else if selected {
+            l.gif = None;
+        }
+        let moving = gif_path.is_some() && l.gif.as_ref().is_some_and(|x| x.1.is_some());
+        if selected && (moving || !matches!(kind, "none" | "glow")) {
             l.animated = Some(Rect::new(r.x - 6.0, r.y - 6.0, r.w + 12.0, r.h + 12.0));
         }
         // sotto l'effetto la base va ridipinta ogni volta
@@ -895,9 +1194,15 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
             }
             None => {}
         }
+        if moving && selected {
+            if let Some((_, Some(a))) = l.gif.as_mut() {
+                a.advance(time);
+                cv.frame(&a.pixels, a.w, a.h, r, 10.0);
+            }
+        }
         if l.animated.is_some() && selected {
             cv.clip(r);
-            fx::paint(cv, kind, r, time);
+            fx::paint(cv, kind, r, time, &l.data.opts.get(&g.id).cloned().unwrap_or_default());
             cv.unclip();
         }
         if look.badge > 0 {
@@ -963,6 +1268,15 @@ fn draw_panel(l: &mut Library, width: f32, height: f32) {
         panel::Page::Sources => "Sorgenti".to_string(),
         panel::Page::Text(panel::Purpose::Rename) => "Rinomina".to_string(),
         panel::Page::Text(panel::Purpose::Category) => "Nuova categoria".to_string(),
+        panel::Page::Edit => "Avvio del gioco".to_string(),
+        panel::Page::Online => match l.online.len() {
+            0 => "SteamGridDB".to_string(),
+            n => format!("‹  {} di {n}  ›", l.online_at + 1),
+        },
+        panel::Page::Text(panel::Purpose::Target) => "Programma o indirizzo".to_string(),
+        panel::Page::Text(panel::Purpose::Args) => "Argomenti".to_string(),
+        panel::Page::Text(panel::Purpose::Url) => "Indirizzo del gioco".to_string(),
+        panel::Page::Text(panel::Purpose::Key) => "Chiave SteamGridDB (Ctrl+V incolla)".to_string(),
         panel::Page::Game => l.games.iter().find(|g| g.id == p.game).map(|g| g.name.clone()).unwrap_or_default(),
     };
     let text = matches!(p.page, panel::Page::Text(_));
@@ -971,7 +1285,8 @@ fn draw_panel(l: &mut Library, width: f32, height: f32) {
     cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, Color(0, 0, 0, 110));
     let row = 42.0;
     let w = 420.0f32.min(width - 24.0);
-    let head = if text { 108.0 } else { 56.0 };
+    let online = p.page == panel::Page::Online;
+    let head = if text { 108.0 } else if online { 56.0 + (height * 0.55).min(380.0) } else { 56.0 };
     let visible = (((height - head - 40.0) / row) as usize).clamp(1, list.len().max(1));
     let h = head + visible as f32 * row + 12.0;
     // sul lato opposto alla copertina scelta, così l'effetto si vede mentre lo si sceglie
@@ -989,7 +1304,28 @@ fn draw_panel(l: &mut Library, width: f32, height: f32) {
         let field = Rect::new(x + 16.0, y + 54.0, w - 32.0, 42.0);
         cv.fill(field, 6.0, t.ctl);
         cv.fill(Rect::new(field.x, field.y + 40.0, field.w, 2.0), 0.0, t.ac);
-        cv.text(&format!("{}|", p.buffer), Rect::new(field.x + 12.0, field.y, field.w - 24.0, field.h), 15.0, false, Align::Left, t.tx);
+        let n = p.buffer.chars().count();
+        let tail: String = p.buffer.chars().skip(n.saturating_sub(40)).collect();
+        cv.text(&format!("{tail}|"), Rect::new(field.x + 12.0, field.y, field.w - 24.0, field.h), 15.0, false, Align::Left, t.tx);
+    }
+    if online {
+        let area = Rect::new(x + 16.0, y + 50.0, w - 32.0, head - 60.0);
+        let ratio = data::SHAPES[l.data.look.shape].1;
+        let pw = area.w.min(area.h / ratio);
+        let pic = Rect::new(area.x + (area.w - pw) / 2.0, area.y + (area.h - pw * ratio) / 2.0, pw, pw * ratio);
+        let file = l.online.get(l.online_at).map(|c| preview_file(&c.1)).filter(|f| f.is_file());
+        if let Some(f) = &file {
+            if l.preview.as_ref().is_none_or(|p| &p.0 != f) {
+                l.preview = cv.image(f, pic.w, pic.h).map(|b| (f.clone(), b));
+            }
+        }
+        match l.preview.as_ref().filter(|p| Some(&p.0) == file.as_ref()) {
+            Some((_, b)) => cv.picture(b, pic, 8.0),
+            None => {
+                let note = if l.online_note.is_empty() { "Carico l'anteprima…" } else { &l.online_note };
+                cv.text(note, area, 14.0, false, Align::Center, t.mut_);
+            }
+        }
     }
     // se le voci non ci stanno, l'elenco segue il fuoco
     let first = (p.focus + 1).saturating_sub(visible);
@@ -1050,7 +1386,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     Some('\u{8}') => {
                         p.buffer.pop();
                     }
-                    Some(c) if !c.is_control() && p.buffer.chars().count() < 60 => p.buffer.push(c),
+                    Some('\u{16}') => {
+                        let text = clipboard(hwnd).unwrap_or_default();
+                        p.buffer.extend(text.trim().chars().filter(|c| !c.is_control()).take(400));
+                    }
+                    Some(c) if !c.is_control() && p.buffer.chars().count() < 400 => p.buffer.push(c),
                     _ => {}
                 }
                 Some(())

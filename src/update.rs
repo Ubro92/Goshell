@@ -35,6 +35,17 @@ pub fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
 }
 
 pub fn get_max(url: &str, max: usize) -> Result<(u32, Vec<u8>), String> {
+    request(url, max, "")
+}
+
+/// Come `get`, con la chiave dell'utente nell'intestazione.
+pub fn get_auth(url: &str, token: &str) -> Result<(u32, Vec<u8>), String> {
+    // una chiave con caratteri strani non deve poter aggiungere intestazioni
+    let token: String = token.chars().filter(char::is_ascii_alphanumeric).collect();
+    request(url, 4 << 20, &format!("Authorization: Bearer {token}\r\n"))
+}
+
+pub fn request(url: &str, max: usize, headers: &str) -> Result<(u32, Vec<u8>), String> {
     let rest = url.strip_prefix("https://").ok_or("indirizzo non https")?;
     let (host, path) = rest.split_once('/').ok_or("indirizzo non valido")?;
     let err = |_| "connessione non riuscita".to_string();
@@ -51,7 +62,8 @@ pub fn get_max(url: &str, max: usize) -> Result<(u32, Vec<u8>), String> {
         if conn.0.is_null() || req.0.is_null() {
             return Err("connessione non riuscita".into());
         }
-        WinHttpSendRequest(req.0, None, None, 0, 0, 0).map_err(err)?;
+        let headers: Vec<u16> = headers.encode_utf16().collect();
+        WinHttpSendRequest(req.0, (!headers.is_empty()).then_some(&headers[..]), None, 0, 0, 0).map_err(err)?;
         WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(err)?;
         let (mut code, mut len) = (0u32, 4u32);
         WinHttpQueryHeaders(req.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(),

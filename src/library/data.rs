@@ -31,6 +31,12 @@ pub struct Data {
     pub look: Look,
     /// Effetto scelto per un singolo gioco (indice in `fx::EFFECTS`).
     pub effects: HashMap<String, usize>,
+    /// Intensità, specchiatura e colori dell'effetto per gioco.
+    pub opts: HashMap<String, super::fx::Opt>,
+    /// GIF scelte: id gioco (o "id|formato") -> file; "" = nessuna.
+    pub gifs: HashMap<String, String>,
+    /// Chiave SteamGridDB già impostata in GameShelf.
+    pub gameshelf_key: String,
     /// Giochi a cui è stato tolto l'effetto proprio.
     pub cleared: HashSet<String>,
     /// Copertine orizzontali scelte a mano in GameShelf.
@@ -122,6 +128,29 @@ impl Data {
                 self.effects.insert(id.clone(), n);
             }
         }
+        for (id, v) in u["FxLevel"].as_object().into_iter().flatten() {
+            self.opts.entry(id.clone()).or_default().level = v.as_u64().unwrap_or(100) as u32;
+        }
+        for id in strings(&u["FxFlip"]) {
+            self.opts.entry(id).or_default().flip = true;
+        }
+        for (id, v) in u["FxOpt"].as_object().into_iter().flatten() {
+            let o = self.opts.entry(id.clone()).or_default();
+            for part in v.as_str().unwrap_or("").split(';') {
+                match part.split_once('=') {
+                    Some(("f", v)) => o.fire = v.into(),
+                    Some(("s", v)) => o.smoke = v.into(),
+                    _ => {}
+                }
+            }
+        }
+        let off: HashSet<String> = strings(&u["GifOff"]).collect();
+        for (key, path) in u["GifPaths"].as_object().into_iter().flatten() {
+            if let Some(p) = path.as_str().filter(|_| !off.contains(key)) {
+                self.gifs.insert(key.clone(), p.into());
+            }
+        }
+        self.gameshelf_key = s(u, "SgdbKey").into();
         for (id, t) in u["Recent"].as_object().into_iter().flatten() {
             self.recent.insert(id.clone(), t.as_u64().unwrap_or(0));
         }
@@ -176,6 +205,21 @@ impl Data {
                 None => {}
             }
         }
+        for (id, o) in u["fxopt"].as_object().into_iter().flatten() {
+            let text = |k: &str, d: &str| o[k].as_str().unwrap_or(d).to_string();
+            let opt = super::fx::Opt {
+                level: o["level"].as_u64().unwrap_or(100) as u32,
+                flip: o["flip"].as_bool().unwrap_or(false),
+                fire: text("fire", "fire"),
+                smoke: text("smoke", "soot"),
+            };
+            self.opts.insert(id.clone(), opt);
+        }
+        for (key, path) in u["gifs"].as_object().into_iter().flatten() {
+            if let Some(p) = path.as_str() {
+                self.gifs.insert(key.clone(), p.into());
+            }
+        }
         // una volta salvate da Goshell, le categorie sono quelle di Goshell
         if let Some(c) = u["cats"].as_array() {
             self.cats = c.iter().map(|c| (s(c, "name").to_string(), strings(&c["games"]).collect())).collect();
@@ -187,6 +231,8 @@ impl Data {
             }
         }
         self.own_manual = u["manual"].as_array().into_iter().flatten().filter_map(manual_game).collect();
+        // un gioco modificato qui sostituisce quello di GameShelf
+        self.manual.retain(|g| !self.own_manual.iter().any(|o| o.id == g.id));
         self.manual.extend(self.own_manual.iter().cloned());
         self.removed.extend(strings(&u["removed"]));
         let n = |k: &str, len: usize| (u["look"][k].as_u64().unwrap_or(0) as usize).min(len - 1);
@@ -223,7 +269,14 @@ impl Data {
         }
         let sources: serde_json::Map<String, Value> =
             scan::SOURCES.iter().map(|s| (s.0.to_string(), j!(!self.off.contains(s.0)))).collect();
+        let fxopt: serde_json::Map<String, Value> = self
+            .opts
+            .iter()
+            .map(|(id, o)| (id.clone(), j!({"level": o.level, "flip": o.flip, "fire": o.fire, "smoke": o.smoke})))
+            .collect();
         let v = j!({
+            "fxopt": fxopt,
+            "gifs": self.gifs,
             "effects": effects,
             "sources": sources,
             "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha,
@@ -232,6 +285,12 @@ impl Data {
         });
         let _ = std::fs::create_dir_all(dir());
         let _ = std::fs::write(dir().join("user.json"), v.to_string());
+    }
+
+    /// La GIF di un gioco nel formato scelto, se c'è.
+    pub fn gif(&self, id: &str, shape: usize) -> Option<&str> {
+        let format = ["vertical", "square", "horizontal"][shape.min(2)];
+        self.gifs.get(id).or_else(|| self.gifs.get(&format!("{id}|{format}"))).map(String::as_str).filter(|p| !p.is_empty())
     }
 
     /// Id che Goshell ha rimesso in vista (serve a non farli tornare nascosti da GameShelf).

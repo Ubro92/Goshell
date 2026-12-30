@@ -44,6 +44,39 @@ pub const REMAP: [(&str, u8); 25] = [
     ("Levetta S destra", 0x07), ("Levetta D su", 0x09), ("Levetta D giù", 0x0a), ("Levetta D sinistra", 0x0b), ("Levetta D destra", 0x0c),
 ];
 pub const VIBRATION: [&str; 4] = ["Spenta", "Bassa", "Media", "Alta"];
+// giroscopio: comandi di lettura e scrittura e le loro voci
+const GET_GYRO: u8 = 0x0D;
+const SET_GYRO: u8 = 0x0E;
+const GYRO_OUTPUT: u8 = 0x02;
+const GYRO_MAP: u8 = 0x03;
+const GYRO_TRIGGER: u8 = 0x05;
+pub const GYRO_TARGETS: [&str; 3] = ["Spento", "Levetta S", "Levetta D"];
+/// Quando il giroscopio agisce: (nome, codice del tasto; 0 = sempre).
+pub const GYRO_HOLD: [(&str, u8); 5] = [("Sempre", 0x00), ("LT", 0x17), ("RT", 0x19), ("LB", 0x16), ("RB", 0x18)];
+
+/// Stato del giroscopio di un controller, letto dal firmware.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Gyro {
+    /// Indice in `GYRO_TARGETS`.
+    pub target: usize,
+    pub sensitivity: u32,
+    pub invert_x: bool,
+    pub invert_y: bool,
+    /// Indice in `GYRO_HOLD`.
+    pub hold: usize,
+}
+
+/// I 12 byte della mappa come li manda Legion Space: i campi a zero restano com'erano.
+fn gyro_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 12] {
+    let mut m = [0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0xff];
+    let s = sensitivity.min(100) as u8;
+    (m[3], m[4]) = (s, s);
+    if let Some((x, y)) = invert {
+        (m[9], m[10]) = (x as u8 + 1, y as u8 + 1);
+    }
+    m
+}
+
 pub const PALETTE: [(u8, u8, u8); 10] =
     [(255, 0, 0), (255, 90, 0), (255, 200, 0), (0, 255, 40), (0, 220, 255), (0, 60, 255), (160, 0, 255), (255, 255, 255), (255, 0, 120), (120, 255, 0)];
 
@@ -285,6 +318,53 @@ impl Lights {
         }
     }
 
+    /// `side`: 0 sinistro, 1 destro. Vale solo col protocollo nuovo.
+    pub fn gyro(&self, side: usize) -> Option<Gyro> {
+        if !self.confirmed {
+            return None;
+        }
+        let get = |sub: u8| request_to(&self.dev, SIDES[side], GET_GYRO, sub, &[]);
+        let target = *get(GYRO_OUTPUT)?.first()?;
+        if !(1..=3).contains(&target) {
+            return None;
+        }
+        let map = get(GYRO_MAP).unwrap_or_default();
+        let at = |i: usize| map.get(i).copied().unwrap_or(0);
+        // [numero di tasti + 1, codice]
+        let trigger = get(GYRO_TRIGGER).unwrap_or_default();
+        let code = if trigger.first() == Some(&2) { trigger.get(1).copied().unwrap_or(0) } else { 0 };
+        Some(Gyro {
+            target: target as usize - 1,
+            sensitivity: Some(at(3) as u32).filter(|s| (1..=100).contains(s)).unwrap_or(50),
+            invert_x: at(9) == 2,
+            invert_y: at(10) == 2,
+            hold: GYRO_HOLD.iter().position(|h| h.1 == code).unwrap_or(0),
+        })
+    }
+
+    fn gyro_set(&self, side: usize, sub: u8, data: &[u8]) -> bool {
+        self.confirmed && request_to(&self.dev, SIDES[side], SET_GYRO, sub, data).is_some_and(|d| d.first() == Some(&0))
+    }
+
+    pub fn set_gyro_target(&self, side: usize, target: usize) -> bool {
+        self.gyro_set(side, GYRO_OUTPUT, &[target.min(2) as u8 + 1])
+    }
+
+    pub fn set_gyro_hold(&self, side: usize, hold: usize) -> bool {
+        match GYRO_HOLD[hold.min(GYRO_HOLD.len() - 1)].1 {
+            0 => self.gyro_set(side, GYRO_TRIGGER, &[1]),
+            code => self.gyro_set(side, GYRO_TRIGGER, &[2, code]),
+        }
+    }
+
+    pub fn set_gyro_sensitivity(&self, side: usize, v: u32) -> bool {
+        self.gyro_set(side, GYRO_MAP, &gyro_map(v.max(1), None))
+    }
+
+    pub fn set_gyro_invert(&self, side: usize, x: bool, y: bool) -> bool {
+        self.gyro_set(side, GYRO_MAP, &gyro_map(0, Some((x, y))))
+    }
+
     /// Assegna un'azione a un tasto posteriore (indici di `BACK` e `REMAP`).
     pub fn remap(&self, button: usize, action: usize) -> bool {
         let (_, side, code) = BACK[button];
@@ -373,6 +453,12 @@ pub fn report() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gyro_map_leaves_other_fields_unchanged() {
+        assert_eq!(gyro_map(40, None), [0, 0, 0, 40, 40, 255, 255, 255, 255, 0, 0, 255]);
+        assert_eq!(gyro_map(0, Some((true, false))), [0, 0, 0, 0, 0, 255, 255, 255, 255, 2, 1, 255]);
+    }
 
     #[test]
     fn config_round_trip_and_clamp() {

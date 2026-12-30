@@ -57,6 +57,9 @@ pub struct Canvas {
     formats: HashMap<(u32, bool, Align), IDWriteTextFormat>,
     icons: HashMap<usize, Vec<ID2D1PathGeometry>>,
     gradients: std::cell::RefCell<HashMap<Gradient, ID2D1Bitmap>>,
+    /// Attenuazione dei colori (intensità di un effetto) e specchiatura in corso.
+    gain: std::cell::Cell<f32>,
+    mirror: std::cell::Cell<Option<f32>>,
 }
 
 /// (tonda o dritta, colori)
@@ -123,13 +126,33 @@ impl Canvas {
             let rt = factory.CreateHwndRenderTarget(&props, &hprops)?;
             let brush = rt.CreateSolidColorBrush(&Color::rgb(0, 0, 0).f(), None)?;
             let family = family(&dwrite);
-            Ok(Canvas { factory, dwrite, rt, brush, family, formats: HashMap::new(), icons: HashMap::new(), gradients: Default::default() })
+            Ok(Canvas { factory, dwrite, rt, brush, family, formats: HashMap::new(), icons: HashMap::new(), gradients: Default::default(), gain: 1.0.into(), mirror: None.into() })
         }
     }
 
     fn set(&self, c: Color) -> &ID2D1SolidColorBrush {
-        unsafe { self.brush.SetColor(&c.f()) };
+        let mut f = c.f();
+        f.a *= self.gain.get();
+        unsafe { self.brush.SetColor(&f) };
         &self.brush
+    }
+
+    /// Colori attenuati fino alla prossima chiamata (1 = pieni).
+    pub fn gain(&self, g: f32) {
+        self.gain.set(g.clamp(0.0, 1.0));
+    }
+
+    fn base(&self) -> Matrix3x2 {
+        match self.mirror.get() {
+            Some(cx) => Matrix3x2 { M11: -1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 2.0 * cx, M32: 0.0 },
+            None => Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+        }
+    }
+
+    /// Specchia quello che segue attorno alla verticale `cx` (None = dritto).
+    pub fn mirrored(&self, cx: Option<f32>) {
+        self.mirror.set(cx);
+        unsafe { self.rt.SetTransform(&self.base()) };
     }
 
     pub fn fill(&self, r: Rect, radius: f32, c: Color) {
@@ -200,6 +223,28 @@ impl Canvas {
         }
     }
 
+    /// Un'immagine da punti BGRA premoltiplicati, adattata a riempire `r` (angoli arrotondati).
+    pub fn frame(&self, pixels: &[u8], w: u32, h: u32, r: Rect, radius: f32) {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        if pixels.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            let Ok(b) = self.rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(pixels.as_ptr() as *const _), w * 4, &props) else { return };
+            let k = (r.w / w as f32).max(r.h / h as f32);
+            let brush = D2D1_BRUSH_PROPERTIES {
+                opacity: 1.0,
+                transform: Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: r.x - (w as f32 * k - r.w) / 2.0, M32: r.y - (h as f32 * k - r.h) / 2.0 },
+            };
+            let Ok(brush) = self.rt.CreateBitmapBrush(&b, None, Some(&brush)) else { return };
+            self.rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
     /// Disegna l'immagine centrata in `r`, con gli angoli arrotondati.
     pub fn picture(&self, b: &ID2D1Bitmap, r: Rect, radius: f32) {
         self.picture_moved(b, r, radius, 0.0, 0.0);
@@ -262,7 +307,7 @@ impl Canvas {
     }
 
     fn stretch(&self, b: &ID2D1Bitmap, r: Rect, opacity: f32) {
-        unsafe { self.rt.DrawBitmap(b, Some(&r.d2d()), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+        unsafe { self.rt.DrawBitmap(b, Some(&r.d2d()), (opacity * self.gain.get()).clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
     }
 
     /// Sfumatura a ellisse: il primo colore è al centro (cx, cy), l'ultimo sul bordo.
@@ -280,10 +325,14 @@ impl Canvas {
         let turn = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s, M32: cy - cx * s - cy * c };
         // nel sistema ruotato il rettangolo da coprire ha questi lati
         let (w, h) = (r.w * c.abs() + r.h * s.abs(), r.w * s.abs() + r.h * c.abs());
+        let turn = match self.mirror.get() {
+            Some(cx) => Matrix3x2 { M11: -turn.M11, M12: turn.M12, M21: -turn.M21, M22: turn.M22, M31: 2.0 * cx - turn.M31, M32: turn.M32 },
+            None => turn,
+        };
         unsafe {
             self.rt.SetTransform(&turn);
             self.stretch(&b, Rect::new(cx - w / 2.0, cy - h / 2.0, w, h), opacity);
-            self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+            self.rt.SetTransform(&self.base());
         }
     }
 

@@ -70,13 +70,17 @@ cargo build --release
 I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, da
 [Handheld Daemon](https://github.com/hhd-dev/hhd) e da [LegionGoRemapper](https://github.com/aarron-lee/LegionGoRemapper).
 
+## Novità 0.9
+
+- Giroscopio (scheda Controller): per ogni controller levetta sinistra o destra, tasto da tenere premuto, sensibilità, assi invertiti. Lo gestisce il firmware del controller.
+- Menu del gioco: intensità, specchiatura e colori dell'effetto; GIF animata; copertine da SteamGridDB (chiave gratuita, Ctrl+V per incollarla).
+- Opzioni libreria: aggiunta da indirizzo, modifica dell'avvio, salvataggio e ripristino di un backup.
+
 ## Novità 0.8
 
 - Copertine anche in formato orizzontale, con immagini proprie (Steam, GameShelf o scelte da file).
 - Gli effetti di GameShelf: uno per tutti i giochi oppure uno per singolo gioco (menu del gioco, tasto Y). Le scelte fatte in GameShelf vengono lette.
 - Sorgenti da accendere e spegnere, nome dello store sulle copertine.
-
-Non ancora portati da GameShelf: GIF per gioco, ricerca copertine su SteamGridDB, intensità e colori di fiamme e fumo, modifica avanzata del gioco, backup.
 
 ## Novità 0.7
 

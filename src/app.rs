@@ -120,6 +120,9 @@ pub struct App {
     pub lights: Option<Lights>,
     pub light: lights::Config,
     pub controls: lights::Controls,
+    /// Giroscopio del controller scelto (0 sinistro, 1 destro), se risponde.
+    gyro: Option<lights::Gyro>,
+    gyro_side: usize,
     /// Colore puntato nella scelta di "I miei".
     mine_cursor: usize,
     /// Giochi fra cui scegliere nella scheda OptiScaler e quello scelto.
@@ -156,6 +159,8 @@ impl App {
             lights: None,
             light: Default::default(),
             controls: Default::default(),
+            gyro: None,
+            gyro_side: 1,
             mine_cursor: 0,
             opti_games: vec![],
             opti_game: 0,
@@ -399,6 +404,8 @@ impl App {
             v.push(Item::info("Controller non trovati", "Servono i controller Legion Go collegati"));
             return;
         };
+        v.push(Item::header("Giroscopio"));
+        self.gyroscope(v, l.confirmed);
         v.push(Item::header("RGB"));
         self.lighting(v);
         v.push(Item::header("Vibrazione e touchpad"));
@@ -413,6 +420,46 @@ impl App {
             if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
             if l.confirmed { "Il controller conferma ogni comando" } else { "Il controller non conferma i comandi" },
         ));
+    }
+
+    fn gyroscope(&self, v: &mut Vec<Item>, supported: bool) {
+        use crate::icons as ic;
+        if !supported {
+            v.push(Item::info("Non disponibile", "Serve il firmware 2025 dei controller"));
+            return;
+        }
+        v.push(Item::new(Id::GyroSide, Kind::Seg { options: vec!["Sinistro", "Destro"], sel: Some(self.gyro_side) }, "Controller").icon(ic::GAMES));
+        let Some(g) = self.gyro else {
+            v.push(Item::info("Il giroscopio non risponde", "Controller acceso e in modalità Gamepad (non FPS)"));
+            return;
+        };
+        v.push(Item::new(Id::GyroTarget, Kind::Seg { options: lights::GYRO_TARGETS.to_vec(), sel: Some(g.target) }, "Muove").icon(ic::SYNC));
+        if g.target > 0 {
+            let holds = lights::GYRO_HOLD.iter().map(|h| h.0).collect();
+            v.push(Item::new(Id::GyroHold, Kind::Seg { options: holds, sel: Some(g.hold) }, "Attivo tenendo premuto").icon(ic::GAMES));
+            v.push(Item::new(Id::GyroSens, Kind::Slider { v: g.sensitivity, min: 1, max: 100, step: 5, unit: "" }, "Sensibilità").icon(ic::SPEED));
+            v.push(Item::new(Id::GyroInvertX, Kind::Toggle(g.invert_x), "Inverti orizzontale").icon(ic::SYNC));
+            v.push(Item::new(Id::GyroInvertY, Kind::Toggle(g.invert_y), "Inverti verticale").icon(ic::SYNC));
+        }
+    }
+
+    fn read_gyro(&mut self) {
+        self.gyro = self.lights.as_ref().and_then(|l| l.gyro(self.gyro_side));
+    }
+
+    /// Cambia un valore del giroscopio: si mostra solo se il controller lo accetta.
+    fn set_gyro(&mut self, change: impl FnOnce(&mut lights::Gyro), send: impl FnOnce(&Lights, usize, &lights::Gyro) -> bool) {
+        let Some(mut g) = self.gyro else { return };
+        let old = g;
+        change(&mut g);
+        if g == old {
+            return;
+        }
+        if self.lights.as_ref().is_some_and(|l| send(l, self.gyro_side, &g)) {
+            self.gyro = Some(g);
+        } else {
+            self.say("Il controller non ha accettato il giroscopio");
+        }
     }
 
     fn optiscaler(&self, v: &mut Vec<Item>) {
@@ -598,6 +645,7 @@ impl App {
             self.controls.vibration = self.settings.get("vibration").and_then(|v| v.parse().ok()).filter(|&v| v < 4);
             self.controls.touchpad = self.settings.get("touchpad").map(|v| v == "1");
         }
+        self.read_gyro();
         self.light = lights::Config::load(&self.settings);
         // finché non si tocca nulla, si mostra quello che c'è sul controller
         if !lights::Config::managed(&self.settings) {
@@ -754,6 +802,7 @@ impl App {
             Id::Brightness => sys::set_brightness(v),
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
+            Id::GyroSens => self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity)),
             Id::LightSpeed => self.set_light(|c| c.speed = v),
             Id::PadSleep => {
                 if self.controls.sleep != Some(v) {
@@ -886,6 +935,10 @@ impl App {
             Id::OptiProxy => {}
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
+            Id::GyroInvertX => self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y)),
+            Id::GyroInvertY => self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y)),
+            Id::GyroSide => self.pick_segment(id, 1 - self.gyro_side),
+            Id::GyroTarget | Id::GyroHold | Id::GyroSens => {}
             Id::LightPulse => self.set_light(|c| c.pulse = !c.pulse),
             Id::LightMine => {
                 let i = self.mine_cursor;
@@ -1021,6 +1074,12 @@ impl App {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
             Id::OptiProxy => self.opti_proxy = i,
+            Id::GyroSide => {
+                self.gyro_side = i;
+                self.read_gyro();
+            }
+            Id::GyroTarget => self.set_gyro(|g| g.target = i, |l, side, g| l.set_gyro_target(side, g.target)),
+            Id::GyroHold => self.set_gyro(|g| g.hold = i, |l, side, g| l.set_gyro_hold(side, g.hold)),
             Id::MapPage => self.map_page = i,
             Id::Background => {
                 self.settings.set("bg", i);
