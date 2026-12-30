@@ -12,6 +12,7 @@ mod library;
 mod lights;
 mod optiscaler;
 mod pad;
+mod role;
 mod settings;
 mod svg;
 mod sys;
@@ -45,6 +46,9 @@ const WM_FOCUSLOST: u32 = WM_APP + 4;
 const WM_PADKEYS: u32 = WM_APP + 5;
 const WM_OPTI: u32 = WM_APP + 6;
 const TIMER_ANIM: usize = 5;
+const TIMER_IDLE: usize = 7;
+/// Chiusa da tanto, l'interfaccia esce e libera la memoria.
+const IDLE_MS: u32 = 20_000;
 pub(crate) const TIMER_FRONT: usize = 6;
 const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
@@ -75,6 +79,9 @@ thread_local! {
     static TOUCH: Cell<Option<Touch>> = const { Cell::new(None) };
     static LEGION: RefCell<keys::Keys> = RefCell::new(Default::default());
     static TOGGLED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// L'interfaccia avviata da questo processo (residente).
+    static CHILD: RefCell<Option<(std::process::Child, Instant)>> = const { RefCell::new(None) };
+    static SHADE: Cell<HWND> = Cell::new(HWND::default());
     static ANIM: RefCell<Option<Anim>> = const { RefCell::new(None) };
     static KEYS: RefCell<Vec<VIRTUAL_KEY>> = const { RefCell::new(Vec::new()) };
     static MAIN: Cell<HWND> = Cell::new(HWND::default());
@@ -123,6 +130,84 @@ fn keep_front() {
     }
 }
 
+/// Residente: passa il comando all'interfaccia, avviandola se non c'è.
+fn ui_command(cmd: usize) {
+    if role::post(role::ui(), role::WM_UI_CMD, cmd) {
+        if let Some(h) = role::ui() {
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+            }
+        }
+        return;
+    }
+    let what = match cmd {
+        role::TOGGLE_MENU | role::SHOW_MENU => "menu",
+        role::TOGGLE_LIBRARY => "library",
+        _ => return,
+    };
+    CHILD.with(|c| {
+        let mut c = c.borrow_mut();
+        // appena avviata e senza finestra: non se ne apre una seconda
+        if c.as_mut().is_some_and(|(p, t)| t.elapsed() < Duration::from_secs(4) && matches!(p.try_wait(), Ok(None))) {
+            return;
+        }
+        let child = std::env::current_exe().and_then(|e| std::process::Command::new(e).arg("--ui").arg(what).spawn());
+        match child {
+            Ok(p) => {
+                unsafe {
+                    let _ = AllowSetForegroundWindow(p.id());
+                }
+                *c = Some((p, Instant::now()));
+            }
+            Err(_) => balloon("Impossibile aprire l'interfaccia"),
+        }
+    });
+}
+
+/// Interfaccia: esegue il comando ricevuto.
+fn ui_execute(cmd: usize) {
+    match cmd {
+        role::TOGGLE_MENU => {
+            if drawer_hwnd().is_some() {
+                hide()
+            } else {
+                show()
+            }
+        }
+        role::TOGGLE_LIBRARY => {
+            if shelf::window().is_some() {
+                shelf::close(true)
+            } else {
+                open_library()
+            }
+        }
+        role::SHOW_MENU => show(),
+        role::HIDE => {
+            hide();
+            shelf::close(true);
+        }
+        _ => {
+            with_app(|a| a.cancel_keep());
+            hide();
+            shelf::close(false);
+            unsafe { PostQuitMessage(0) };
+        }
+    }
+}
+
+/// Interfaccia: a finestre chiuse e senza lavori in corso, dopo un po' si esce.
+fn idle_check() {
+    if drawer_hwnd().is_some() || shelf::window().is_some() {
+        return;
+    }
+    let busy = APP.with(|a| a.try_borrow().map_or(true, |a| a.as_ref().is_some_and(|a| a.opti_busy)));
+    if !busy && !shelf::working() {
+        unsafe { PostQuitMessage(0) };
+    }
+}
+
 fn run(e: Effect) {
     match e {
         Effect::Hide => hide(),
@@ -134,13 +219,17 @@ fn run(e: Effect) {
             }
         }
         Effect::KeysAfterClose(k) => {
-            hide();
+            if role::is_ui() {
+                hide();
+            } else {
+                role::post(role::ui(), role::WM_UI_CMD, role::HIDE);
+            }
             KEYS.with(|x| *x.borrow_mut() = k);
             unsafe {
                 SetTimer(MAIN.get(), TIMER_KEYS, 250, None);
             }
         }
-        Effect::CheckUpdate => check_update(),
+        Effect::CheckUpdate => role::tell_resident(role::WM_CHECK),
         Effect::Library => open_library(),
         Effect::OptiInstall(id, dir, proxy) => {
             let main = MAIN.get().0 as isize;
@@ -154,19 +243,41 @@ fn run(e: Effect) {
             });
         }
         Effect::OptiFolder(id) => choose_game_folder(&id),
-        Effect::Elevate => elevate(),
+        Effect::Elevate => {
+            hide();
+            role::tell_resident(role::WM_ELEVATE);
+        }
+        // il file è già salvato: applica il residente, che cura anche le animazioni
         Effect::Lights => unsafe {
             SetTimer(MAIN.get(), TIMER_LIGHTS, 150, None);
         },
-        Effect::Quit => unsafe {
-            hide();
-            let _ = DestroyWindow(MAIN.get());
-        },
+        Effect::Quit => {
+            if role::is_ui() {
+                role::tell_resident(role::WM_QUITALL);
+            } else {
+                role::post(role::ui(), role::WM_UI_CMD, role::EXIT);
+                unsafe {
+                    let _ = DestroyWindow(MAIN.get());
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn library_closed() {
+    unsafe {
+        if drawer_hwnd().is_some() {
+            let _ = ShowWindow(SHADE.get(), SW_SHOWNOACTIVATE);
+        }
+        SetTimer(MAIN.get(), TIMER_IDLE, IDLE_MS, None);
     }
 }
 
 fn open_library() {
     let download = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("covers", true))).unwrap_or(true));
+    unsafe {
+        let _ = ShowWindow(SHADE.get(), SW_HIDE);
+    }
     shelf::open(download, drawer_hwnd());
 }
 
@@ -190,7 +301,8 @@ fn opti_result(r: Result<String, String>) {
     };
     with_app(|a| a.opti_busy = false);
     if drawer_hwnd().is_none() {
-        balloon(&text);
+        show();
+        with_app(|a| a.say(text));
     } else {
         with_app(|a| {
             a.opti_state();
@@ -247,17 +359,16 @@ fn update_result(o: update::Outcome) {
         Failed(e) => format!("Aggiornamento non riuscito: {e}"),
         Installed(tag) => return restart(&tag),
     };
-    if drawer_hwnd().is_none() {
+    let code = if text.starts_with("Sei già") { 0 } else if text.starts_with("Nessuna") { 1 } else { 2 };
+    if !role::post(role::ui(), role::WM_UPDSTATUS, code) {
         balloon(&text);
-    } else {
-        with_app(|a| a.say(text));
     }
 }
 
 fn restart(tag: &str) {
-    let open = drawer_hwnd().is_some();
-    // prima si chiude: la finestra vecchia non deve togliere il fuoco a quella nuova
-    hide();
+    let open = role::ui().is_some();
+    // l'interfaccia in corso è della versione vecchia
+    role::post(role::ui(), role::WM_UI_CMD, role::EXIT);
     unsafe {
         // il nuovo processo deve poter prendere il posto di questo
         let _ = CloseHandle(MUTEX.replace(HANDLE::default()));
@@ -302,7 +413,7 @@ fn run_as_admin(args: &str) -> bool {
 }
 
 fn elevate() {
-    hide();
+    role::post(role::ui(), role::WM_UI_CMD, role::EXIT);
     unsafe {
         let _ = CloseHandle(MUTEX.replace(HANDLE::default()));
     }
@@ -311,8 +422,7 @@ fn elevate() {
     } else {
         acquire_mutex();
         with_app(|a| a.settings.set("admin", 0));
-        show();
-        with_app(|a| a.say("Permesso negato: TDP non attivato"));
+        balloon("Permesso negato: TDP non attivato");
     }
 }
 
@@ -383,15 +493,13 @@ fn tray_menu(hwnd: HWND) {
         let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, None);
         let _ = DestroyMenu(m);
         match cmd.0 {
-            1 => show(),
-            5 => open_library(),
+            1 => ui_command(role::SHOW_MENU),
+            5 => ui_command(role::TOGGLE_LIBRARY),
             2 => {
                 with_app(|a| {
+                    a.settings.reload();
                     let on = !sys::autostart(&a.settings);
                     sys::set_autostart(&mut a.settings, on);
-                    if a.open {
-                        a.refresh()
-                    }
                 });
             }
             3 => check_update(),
@@ -466,11 +574,7 @@ fn toggle_drawer() {
         return;
     }
     TOGGLED.set(Some(Instant::now()));
-    if drawer_hwnd().is_some() {
-        hide();
-    } else {
-        show();
-    }
+    ui_command(role::TOGGLE_MENU);
 }
 
 fn shortcut(a: keys::Action) {
@@ -478,9 +582,7 @@ fn shortcut(a: keys::Action) {
     let chord: &[VIRTUAL_KEY] = match a {
         K::None => return,
         K::Menu => return toggle_drawer(),
-        K::Library => {
-            return if shelf::window().is_some() { shelf::close(true) } else { open_library() };
-        }
+        K::Library => return ui_command(role::TOGGLE_LIBRARY),
         K::Thermal => return next_thermal_mode(),
         K::Keyboard => &[VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)],
         K::Screenshot => &[VK_LWIN, VK_SNAPSHOT],
@@ -515,6 +617,10 @@ fn pad_keys(old: u32, new: u32) {
             a.refresh();
         }
     });
+    // nell'interfaccia i tasti servono solo alla prova: le azioni le fa il residente
+    if role::is_ui() {
+        return;
+    }
     for a in actions {
         shortcut(a);
     }
@@ -547,8 +653,11 @@ fn show() {
     unsafe {
         PREVIOUS.set(GetForegroundWindow());
         let instance = GetModuleHandleW(None).unwrap_or_default();
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("GoshellDrawer"), w!("Goshell"), WS_POPUP,
-            x, y, width, height, None, None, instance, None) else { return };
+        // niente WS_EX_TOOLWINDOW: Windows non le considera "a schermo intero"
+        let shade = show_shade();
+        SHADE.set(shade);
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST, w!("GoshellDrawer"), w!("Goshell"), WS_POPUP,
+            x, y, width, height, shade, None, instance, None) else { return hide_shade() };
         let round = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round as *const _ as *const c_void, 4);
         let light = sys::light_theme();
@@ -556,6 +665,7 @@ fn show() {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const c_void, 4);
         let Ok(canvas) = draw::Canvas::new(hwnd) else {
             let _ = DestroyWindow(hwnd);
+            hide_shade();
             return;
         };
         let theme = ui::Theme::new(light, sys::accent(light));
@@ -598,6 +708,8 @@ fn hide() {
         }
         sys::mark_fullscreen(hwnd, false);
         let _ = DestroyWindow(hwnd);
+        hide_shade();
+        SetTimer(MAIN.get(), TIMER_IDLE, IDLE_MS, None);
         let _ = KillTimer(MAIN.get(), TIMER_TICK);
         SetTimer(MAIN.get(), TIMER_PAD, if shelf::window().is_some() { 33 } else { 100 }, None);
         shelf::relayout(None);
@@ -769,11 +881,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let open = drawer.is_some() || library.is_some();
                 let combo_on = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("combo", true))).unwrap_or(true));
                 // chiusa e senza combinazione: nessuna lettura dei controller
-                if !open && !combo_on {
+                let ui = role::is_ui();
+                if !open && (ui || !combo_on) {
                     return LRESULT(0);
                 }
                 let ev = PAD.with(|p| p.borrow_mut().poll(open));
-                if ev.combo && combo_on {
+                if ev.combo && combo_on && !ui {
                     toggle_drawer();
                 }
                 for n in ev.nav {
@@ -787,13 +900,18 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             TIMER_TICK => with_app(|a| a.tick()),
             TIMER_ANIM => animation_frame(),
+            TIMER_IDLE => idle_check(),
             TIMER_FRONT => {
                 let _ = KillTimer(hwnd, TIMER_FRONT);
                 keep_front();
             }
             TIMER_LIGHTS => {
                 let _ = KillTimer(hwnd, TIMER_LIGHTS);
-                apply_lights();
+                if role::is_ui() {
+                    role::tell_resident(role::WM_LIGHTS);
+                } else {
+                    apply_lights();
+                }
             }
             TIMER_KEYS => {
                 let _ = KillTimer(hwnd, TIMER_KEYS);
@@ -801,28 +919,36 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             _ => {}
         },
-        WM_HOTKEY if wp.0 == 2 => {
-            if shelf::window().is_some() {
-                shelf::close(true);
-            } else {
-                open_library();
-            }
+        WM_HOTKEY if wp.0 == 2 => ui_command(role::TOGGLE_LIBRARY),
+        WM_HOTKEY => ui_command(role::TOGGLE_MENU),
+        WM_SHOWDRAWER => ui_command(role::SHOW_MENU),
+        role::WM_UI_CMD => ui_execute(wp.0),
+        role::WM_RELOAD => with_app(|a| a.settings.reload()),
+        role::WM_LIGHTS => {
+            with_app(|a| a.settings.reload());
+            SetTimer(hwnd, TIMER_LIGHTS, 20, None);
         }
-        WM_HOTKEY => {
-            if drawer_hwnd().is_some() {
-                hide();
-            } else {
-                show();
-            }
+        role::WM_CHECK => check_update(),
+        role::WM_ELEVATE => {
+            with_app(|a| a.settings.reload());
+            elevate();
         }
-        WM_SHOWDRAWER => show(),
+        role::WM_QUITALL => run(Effect::Quit),
+        role::WM_UPDSTATUS => {
+            let text = match wp.0 {
+                0 => format!("Sei già alla versione più recente (v{})", update::CURRENT),
+                1 => "Nessuna versione pubblicata sul repo".into(),
+                _ => "Aggiornamento non riuscito".into(),
+            };
+            with_app(|a| a.say(text));
+        }
         WM_OPTI => opti_result(*Box::from_raw(lp.0 as *mut Result<String, String>)),
         WM_PADKEYS => pad_keys(lp.0 as u32, wp.0 as u32),
         WM_FOCUSLOST => focus_lost(),
         shelf::WM_GAMES => shelf::games_found(lp.0),
         shelf::WM_COVERS => shelf::covers_arrived(),
         WM_TRAY => match lp.0 as u32 {
-            WM_LBUTTONUP => show(),
+            WM_LBUTTONUP => ui_command(role::SHOW_MENU),
             WM_RBUTTONUP => tray_menu(hwnd),
             _ => {}
         },
@@ -833,11 +959,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let c = lights::Config::load(&a.settings);
                 lights::Config::managed(&a.settings) && c.on && c.accent
             })));
-            if follows == Some(true) {
+            if follows == Some(true) && !role::is_ui() {
                 SetTimer(hwnd, TIMER_LIGHTS, 1000, None);
             }
         }
-        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize => {
+        WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize && !role::is_ui() => {
             SetTimer(hwnd, TIMER_LIGHTS, 3000, None);
         }
         WM_DISPLAYCHANGE => {
@@ -875,6 +1001,9 @@ fn main() {
             }
             return;
         }
+        if let Some(i) = args.iter().position(|a| a == "--ui") {
+            return run_ui(args.get(i + 1).map_or("menu", String::as_str));
+        }
         // una sola istanza; dopo un aggiornamento si attende che la vecchia esca
         let mut first = false;
         for _ in 0..if has(HANDOVER) { 30 } else { 1 } {
@@ -907,40 +1036,119 @@ fn main() {
         sys::refresh_autostart(&mut settings);
 
         let instance = GetModuleHandleW(None).unwrap_or_default();
-        for (name, proc) in [(w!("GoshellMain"), main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (w!("GoshellDrawer"), drawer_proc)] {
-            let class = WNDCLASSW {
-                lpfnWndProc: Some(proc),
-                hInstance: instance.into(),
-                lpszClassName: name,
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                ..Default::default()
-            };
-            RegisterClassW(&class);
-        }
+        register_class(w!("GoshellMain"), main_proc);
         APP.with(|a| *a.borrow_mut() = Some(App::new(settings)));
         let Ok(main) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("GoshellMain"), w!("Goshell"), WS_POPUP, 0, 0, 0, 0, None, None, instance, None) else { return };
         MAIN.set(main);
         // da amministratore, Windows scarterebbe i messaggi di processi normali
-        for m in [WM_TRAY, WM_SHOWDRAWER, RegisterWindowMessageW(w!("TaskbarCreated"))] {
+        for m in [WM_TRAY, WM_SHOWDRAWER, role::WM_RELOAD, RegisterWindowMessageW(w!("TaskbarCreated"))] {
             let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
         }
         add_tray(main);
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
-        shelf::register();
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_LIGHTS, 3000, None);
         input::start(main, WM_PADKEYS);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
         if has("--library") {
-            open_library();
+            ui_command(role::TOGGLE_LIBRARY);
         } else if !has("--hidden") {
-            show();
+            ui_command(role::SHOW_MENU);
         }
+        message_loop();
+    }
+}
+
+fn register_class(name: PCWSTR, proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT) {
+    unsafe {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: name,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+    }
+}
+
+fn message_loop() {
+    unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Il processo dell'interfaccia: vive finché c'è qualcosa da mostrare.
+fn run_ui(what: &str) {
+    unsafe {
+        role::set_ui();
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        register_class(w!("GoshellUI"), main_proc);
+        register_class(w!("GoshellDrawer"), drawer_proc);
+        register_class(w!("GoshellShade"), shade_proc);
+        shelf::register();
+        APP.with(|a| *a.borrow_mut() = Some(App::new(settings::Settings::load())));
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let Ok(main) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("GoshellUI"), w!("Goshell"), WS_POPUP, 0, 0, 0, 0, None, None, instance, None) else { return };
+        MAIN.set(main);
+        for m in [role::WM_UI_CMD, role::WM_UPDSTATUS] {
+            let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
+        }
+        SetTimer(main, TIMER_PAD, 100, None);
+        SetTimer(main, TIMER_IDLE, IDLE_MS, None);
+        input::start(main, WM_PADKEYS);
+        if what == "library" {
+            open_library();
+        } else {
+            show();
+        }
+        message_loop();
+        with_app(|a| a.cancel_keep());
+    }
+}
+
+/// Velo scuro dietro il menu: copre tutto lo schermo, così la barra di Windows
+/// cede il posto, e un tocco fuori dal menu lo chiude.
+unsafe extern "system" fn shade_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_RBUTTONUP => hide(),
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    LRESULT(0)
+}
+
+fn show_shade() -> HWND {
+    unsafe {
+        let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let r = info.rcMonitor;
+        let instance = GetModuleHandleW(None).unwrap_or_default();
+        let shade = CreateWindowExW(WS_EX_TOPMOST | WS_EX_LAYERED, w!("GoshellShade"), w!("Goshell"), WS_POPUP,
+            r.left, r.top, r.right - r.left, r.bottom - r.top, None, None, instance, None).unwrap_or_default();
+        let _ = SetLayeredWindowAttributes(shade, COLORREF(0), 90, LWA_ALPHA);
+        // con la libreria aperta lo schermo è già coperto: il velo la oscurerebbe
+        if shelf::window().is_none() {
+            let _ = ShowWindow(shade, SW_SHOWNOACTIVATE);
+        }
+        sys::mark_fullscreen(shade, true);
+        shade
+    }
+}
+
+fn hide_shade() {
+    let shade = SHADE.replace(HWND::default());
+    if !shade.is_invalid() {
+        sys::mark_fullscreen(shade, false);
+        unsafe {
+            let _ = DestroyWindow(shade);
         }
     }
 }

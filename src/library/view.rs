@@ -151,7 +151,7 @@ pub fn open(download: bool, drawer: Option<HWND>) {
     unsafe {
         let previous = GetForegroundWindow();
         let instance = GetModuleHandleW(None).unwrap_or_default();
-        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, w!("GoshellLibrary"), w!("Libreria"), WS_POPUP,
+        let Ok(hwnd) = CreateWindowExW(WS_EX_TOPMOST, w!("GoshellLibrary"), w!("Libreria"), WS_POPUP,
             x, y, width, height, None, None, instance, None) else { return };
         let Ok(canvas) = Canvas::new(hwnd) else {
             let _ = DestroyWindow(hwnd);
@@ -187,6 +187,12 @@ pub fn close(restore_focus: bool) {
         sys::mark_fullscreen(hwnd, false);
         let _ = DestroyWindow(hwnd);
     }
+    crate::library_closed();
+}
+
+/// Vero se ci sono ricerche o scaricamenti in corso.
+pub fn working() -> bool {
+    SCANNING.load(Ordering::SeqCst) || FETCHING.load(Ordering::SeqCst)
 }
 
 fn post(main: isize, msg: u32, value: isize) -> bool {
