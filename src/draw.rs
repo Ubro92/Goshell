@@ -56,6 +56,21 @@ pub struct Canvas {
     family: HSTRING,
     formats: HashMap<(u32, bool, Align), IDWriteTextFormat>,
     icons: HashMap<usize, Vec<ID2D1PathGeometry>>,
+    gradients: std::cell::RefCell<HashMap<Gradient, ID2D1Bitmap>>,
+}
+
+/// (tonda o dritta, colori)
+type Gradient = (bool, Vec<(u32, [u8; 4])>);
+
+/// Il colore della sfumatura in `t`, in BGRA premoltiplicato.
+fn premultiplied(stops: &[(f32, Color)], t: f32) -> [u8; 4] {
+    let next = stops.iter().position(|s| s.0 >= t).unwrap_or(stops.len() - 1);
+    let (a, b) = (stops[next.saturating_sub(1)], stops[next]);
+    let k = if b.0 > a.0 { ((t - a.0) / (b.0 - a.0)).clamp(0.0, 1.0) } else { 0.0 };
+    let mix = |x: u8, y: u8| x as f32 + (y as f32 - x as f32) * k;
+    let alpha = mix(a.1 .3, b.1 .3);
+    let p = |x: u8, y: u8| (mix(x, y) * alpha / 255.0).round() as u8;
+    [p(a.1 .2, b.1 .2), p(a.1 .1, b.1 .1), p(a.1 .0, b.1 .0), alpha.round() as u8]
 }
 
 fn family(dwrite: &IDWriteFactory) -> HSTRING {
@@ -78,6 +93,15 @@ fn family(dwrite: &IDWriteFactory) -> HSTRING {
 
 impl Canvas {
     pub fn new(hwnd: HWND) -> windows::core::Result<Self> {
+        Self::with_present(hwnd, D2D1_PRESENT_OPTIONS_NONE)
+    }
+
+    /// Conserva il disegno precedente: si può ridisegnare solo una parte della finestra.
+    pub fn retained(hwnd: HWND) -> windows::core::Result<Self> {
+        Self::with_present(hwnd, D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS)
+    }
+
+    fn with_present(hwnd: HWND, present: D2D1_PRESENT_OPTIONS) -> windows::core::Result<Self> {
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -94,12 +118,12 @@ impl Canvas {
             let hprops = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: D2D_SIZE_U { width: r.right as u32, height: r.bottom as u32 },
-                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                presentOptions: present,
             };
             let rt = factory.CreateHwndRenderTarget(&props, &hprops)?;
             let brush = rt.CreateSolidColorBrush(&Color::rgb(0, 0, 0).f(), None)?;
             let family = family(&dwrite);
-            Ok(Canvas { factory, dwrite, rt, brush, family, formats: HashMap::new(), icons: HashMap::new() })
+            Ok(Canvas { factory, dwrite, rt, brush, family, formats: HashMap::new(), icons: HashMap::new(), gradients: Default::default() })
         }
     }
 
@@ -178,15 +202,88 @@ impl Canvas {
 
     /// Disegna l'immagine centrata in `r`, con gli angoli arrotondati.
     pub fn picture(&self, b: &ID2D1Bitmap, r: Rect, radius: f32) {
+        self.picture_moved(b, r, radius, 0.0, 0.0);
+    }
+
+    /// Come `picture`, ingrandita di `zoom` (frazione) e spostata di `dx`.
+    pub fn picture_moved(&self, b: &ID2D1Bitmap, r: Rect, radius: f32, zoom: f32, dx: f32) {
         unsafe {
             let size = b.GetSize();
             let props = D2D1_BRUSH_PROPERTIES {
                 opacity: 1.0,
-                transform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: r.x - (size.width - r.w) / 2.0, M32: r.y - (size.height - r.h) / 2.0 },
+                transform: Matrix3x2 {
+                    M11: 1.0 + zoom,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0 + zoom,
+                    M31: r.x - (size.width * (1.0 + zoom) - r.w) / 2.0 + dx,
+                    M32: r.y - (size.height * (1.0 + zoom) - r.h) / 2.0,
+                },
             };
             let Ok(brush) = self.rt.CreateBitmapBrush(b, None, Some(&props)) else { return };
             let rr = D2D1_ROUNDED_RECT { rect: r.d2d(), radiusX: radius, radiusY: radius };
             self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+    }
+
+    pub fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, c: Color, width: f32) {
+        unsafe { self.rt.DrawLine(D2D_POINT_2F { x: x0, y: y0 }, D2D_POINT_2F { x: x1, y: y1 }, self.set(c), width, None) };
+    }
+
+    /// Immagine di una sfumatura, calcolata una volta sola: `at` dà la posizione (0..1) di ogni punto.
+    /// Così la resa non dipende dai pennelli sfumati di Direct2D.
+    fn gradient(&self, round: bool, stops: &[(f32, Color)]) -> Option<ID2D1Bitmap> {
+        let key = (round, stops.iter().map(|s| (s.0.to_bits(), [s.1 .0, s.1 .1, s.1 .2, s.1 .3])).collect::<Vec<_>>());
+        if let Some(b) = self.gradients.borrow().get(&key) {
+            return Some(b.clone());
+        }
+        let (w, h) = if round { (64u32, 64u32) } else { (64, 2) };
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let t = if round {
+                    let (dx, dy) = ((x as f32 + 0.5) / 32.0 - 1.0, (y as f32 + 0.5) / 32.0 - 1.0);
+                    (dx * dx + dy * dy).sqrt().min(1.0)
+                } else {
+                    x as f32 / (w - 1) as f32
+                };
+                pixels.extend_from_slice(&premultiplied(stops, t));
+            }
+        }
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U { width: w, height: h };
+        let b = unsafe { self.rt.CreateBitmap(size, Some(pixels.as_ptr() as *const _), w * 4, &props) }.ok()?;
+        self.gradients.borrow_mut().insert(key, b.clone());
+        Some(b)
+    }
+
+    fn stretch(&self, b: &ID2D1Bitmap, r: Rect, opacity: f32) {
+        unsafe { self.rt.DrawBitmap(b, Some(&r.d2d()), opacity.clamp(0.0, 1.0), D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None) };
+    }
+
+    /// Sfumatura a ellisse: il primo colore è al centro (cx, cy), l'ultimo sul bordo.
+    pub fn glow(&self, cx: f32, cy: f32, rx: f32, ry: f32, opacity: f32, stops: &[(f32, Color)]) {
+        if let Some(b) = self.gradient(true, stops) {
+            self.stretch(&b, Rect::new(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry), opacity);
+        }
+    }
+
+    /// Sfumatura che riempie `r`, con il primo colore sul lato opposto ad `angle` (gradi, 0 = verso destra).
+    pub fn ramp(&self, r: Rect, angle: f32, opacity: f32, stops: &[(f32, Color)]) {
+        let Some(b) = self.gradient(false, stops) else { return };
+        let (s, c) = angle.to_radians().sin_cos();
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let turn = Matrix3x2 { M11: c, M12: s, M21: -s, M22: c, M31: cx - cx * c + cy * s, M32: cy - cx * s - cy * c };
+        // nel sistema ruotato il rettangolo da coprire ha questi lati
+        let (w, h) = (r.w * c.abs() + r.h * s.abs(), r.w * s.abs() + r.h * c.abs());
+        unsafe {
+            self.rt.SetTransform(&turn);
+            self.stretch(&b, Rect::new(cx - w / 2.0, cy - h / 2.0, w, h), opacity);
+            self.rt.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
         }
     }
 

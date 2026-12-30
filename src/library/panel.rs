@@ -1,6 +1,7 @@
 //! I riquadri sopra la libreria: menu del gioco, opzioni, categorie, testo.
 use super::data::{self, Data, Look};
-use super::scan::Game;
+use super::fx;
+use super::scan::{self, Game};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Purpose {
@@ -13,6 +14,7 @@ pub enum Page {
     Game,
     Options,
     Categories,
+    Sources,
     Text(Purpose),
 }
 
@@ -34,6 +36,10 @@ pub enum Act {
     Shape,
     Titles,
     Effect,
+    GameEffect,
+    Badge,
+    Sources,
+    Source(usize),
     Background,
     Wallpaper,
     Sort,
@@ -68,10 +74,27 @@ pub fn cycle(look: &mut Look, a: Act, d: i32) {
     match a {
         Act::Size => step(&mut look.size, data::SIZES.len()),
         Act::Shape => step(&mut look.shape, data::SHAPES.len()),
-        Act::Effect => step(&mut look.effect, data::EFFECTS.len()),
+        Act::Effect => step(&mut look.effect, fx::EFFECTS.len()),
+        Act::Badge => step(&mut look.badge, data::BADGES.len()),
         Act::Background => step(&mut look.background, crate::wallpaper::NAMES.len()),
         Act::Titles => look.titles = !look.titles,
         _ => {}
+    }
+}
+
+/// L'effetto del singolo gioco: "come tutti" (nessuno proprio) oppure uno della lista.
+pub fn cycle_game(d: &mut Data, id: &str, step: i32) {
+    let len = fx::EFFECTS.len() as i32 + 1;
+    let now = d.effects.get(id).map_or(0, |&n| n as i32 + 1);
+    match (now + step).rem_euclid(len) {
+        0 => {
+            d.effects.remove(id);
+            d.cleared.insert(id.into());
+        }
+        n => {
+            d.cleared.remove(id);
+            d.effects.insert(id.into(), n as usize - 1);
+        }
     }
 }
 
@@ -84,6 +107,7 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
             let mut out = vec![
                 row("Gioca", "", Act::Play),
                 row("Preferito", yes(d.favorites.contains(&g.id)), Act::Favorite),
+                row("Effetto", &d.effects.get(&g.id).map_or("‹ Come tutti ›".into(), |&n| format!("‹ {} ›", fx::EFFECTS[n].1)), Act::GameEffect),
                 row("Categorie", "›", Act::Categories),
                 row("Rinomina", "›", Act::Rename),
                 row("Cambia copertina", "da file ›", Act::Cover),
@@ -101,7 +125,9 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
                 row("Copertine", data::SIZES[l.size].0, Act::Size),
                 row("Formato", data::SHAPES[l.shape].0, Act::Shape),
                 row("Titoli sotto le copertine", yes(l.titles), Act::Titles),
-                row("Effetto sul gioco scelto", data::EFFECTS[l.effect], Act::Effect),
+                row("Effetto per tutti i giochi", &format!("‹ {} ›", fx::EFFECTS[l.effect].1), Act::Effect),
+                row("Nome dello store sulle copertine", data::BADGES[l.badge], Act::Badge),
+                row("Sorgenti", "›", Act::Sources),
                 row("Sfondo (menu e libreria)", crate::wallpaper::NAMES[l.background], Act::Background),
                 row("Immagine di sfondo", "scegli ›", Act::Wallpaper),
                 row("Ordine", if d.alpha { "Alfabetico" } else { "Ultimi giocati" }, Act::Sort),
@@ -123,6 +149,7 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
             }
             out
         }
+        Page::Sources => scan::SOURCES.iter().enumerate().map(|(i, (id, name))| row(name, yes(!d.off.contains(*id)), Act::Source(i))).collect(),
         Page::Text(_) => vec![row("Conferma", "Invio", Act::Confirm), row("Tastiera a schermo", "", Act::Keyboard)],
     }
 }

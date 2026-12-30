@@ -29,6 +29,12 @@ pub struct Data {
     pub own_manual: Vec<Game>,
     pub removed: HashSet<String>,
     pub look: Look,
+    /// Effetto scelto per un singolo gioco (indice in `fx::EFFECTS`).
+    pub effects: HashMap<String, usize>,
+    /// Giochi a cui è stato tolto l'effetto proprio.
+    pub cleared: HashSet<String>,
+    /// Copertine orizzontali scelte a mano in GameShelf.
+    pub chosen_wide: HashMap<String, String>,
 }
 
 /// Aspetto della griglia: indici nelle rispettive liste di scelte.
@@ -36,14 +42,18 @@ pub struct Data {
 pub struct Look {
     pub size: usize,
     pub shape: usize,
+    /// Effetto per tutti i giochi (indice in `fx::EFFECTS`).
     pub effect: usize,
     pub background: usize,
     pub titles: bool,
+    /// Dove scrivere lo store sulla copertina (indice in `BADGES`).
+    pub badge: usize,
 }
 
 pub const SIZES: [(&str, f32); 3] = [("Medie", 148.0), ("Grandi", 190.0), ("Piccole", 118.0)];
-pub const SHAPES: [(&str, f32); 2] = [("Verticali", 1.5), ("Quadrate", 1.0)];
-pub const EFFECTS: [&str; 4] = ["Zoom", "Respiro", "Bagliore", "Nessuno"];
+pub const SHAPES: [(&str, f32); 3] = [("Verticali", 1.5), ("Quadrate", 1.0), ("Orizzontali", 215.0 / 460.0)];
+pub const WIDE: usize = 2;
+pub const BADGES: [&str; 5] = ["Nascosta", "In alto a sinistra", "In alto a destra", "In basso a sinistra", "In basso a destra"];
 
 fn manual_game(m: &Value) -> Option<Game> {
     let g = Game {
@@ -87,6 +97,7 @@ impl Data {
     /// Prima i dati di GameShelf, poi quelli scritti da Goshell, che hanno la precedenza.
     pub fn load() -> Data {
         let mut d = Data::default();
+        d.look.effect = 1; // Bagliore
         if let Some(gs) = gameshelf() {
             if let Some(u) = json(&gs.join("user.json")) {
                 d.merge_gameshelf(&u);
@@ -106,10 +117,18 @@ impl Data {
             }
         }
         self.hidden.extend(strings(&u["Hidden"]));
+        for (id, fx) in u["Effects"].as_object().into_iter().flatten() {
+            if let Some(n) = fx.as_str().and_then(super::fx::find) {
+                self.effects.insert(id.clone(), n);
+            }
+        }
         for (id, t) in u["Recent"].as_object().into_iter().flatten() {
             self.recent.insert(id.clone(), t.as_u64().unwrap_or(0));
         }
         self.alpha = s(u, "TileSort") == "alpha";
+        if let Some(n) = super::fx::find(s(u, "EffectAll")) {
+            self.look.effect = n;
+        }
         self.off.extend(u["Sources"].as_object().into_iter().flatten().filter(|(_, on)| on.as_bool() == Some(false)).map(|(k, _)| k.clone()));
         self.manual.extend(u["Manual"].as_array().into_iter().flatten().filter_map(manual_game));
         for c in u["Cats"].as_array().into_iter().flatten() {
@@ -118,8 +137,12 @@ impl Data {
             }
         }
         for (key, path) in u["CoverPaths"].as_object().into_iter().flatten() {
-            if let (Some((id, "vertical")), Some(p)) = (key.rsplit_once('|'), path.as_str()) {
-                self.chosen.insert(id.into(), p.into());
+            if let (Some((id, format)), Some(p)) = (key.rsplit_once('|'), path.as_str()) {
+                match format {
+                    "vertical" => self.chosen.insert(id.into(), p.into()),
+                    "horizontal" => self.chosen_wide.insert(id.into(), p.into()),
+                    _ => None,
+                };
             }
         }
     }
@@ -138,6 +161,21 @@ impl Data {
             self.alpha = a;
         }
         self.favorites.extend(strings(&u["favorites"]));
+        for (id, fx) in u["effects"].as_object().into_iter().flatten() {
+            match fx.as_str() {
+                // "" = tolto qui: torna come gli altri, anche se GameShelf ne ha uno
+                Some("") => {
+                    self.cleared.insert(id.clone());
+                    self.effects.remove(id);
+                }
+                Some(t) => {
+                    if let Some(n) = super::fx::find(t) {
+                        self.effects.insert(id.clone(), n);
+                    }
+                }
+                None => {}
+            }
+        }
         // una volta salvate da Goshell, le categorie sono quelle di Goshell
         if let Some(c) = u["cats"].as_array() {
             self.cats = c.iter().map(|c| (s(c, "name").to_string(), strings(&c["games"]).collect())).collect();
@@ -155,10 +193,18 @@ impl Data {
         self.look = Look {
             size: n("size", SIZES.len()),
             shape: n("shape", SHAPES.len()),
-            effect: n("effect", EFFECTS.len()),
+            effect: u["look"]["fx"].as_str().and_then(super::fx::find).unwrap_or(self.look.effect),
             background: 0,
             titles: u["look"]["titles"].as_bool().unwrap_or(false),
+            badge: n("badge", BADGES.len()),
         };
+        for (id, on) in u["sources"].as_object().into_iter().flatten() {
+            if on.as_bool() == Some(false) {
+                self.off.insert(id.clone());
+            } else {
+                self.off.remove(id);
+            }
+        }
     }
 
     /// Scrive solo quello che appartiene a Goshell; GameShelf non viene mai modificato.
@@ -170,10 +216,19 @@ impl Data {
             .map(|g| j!({"Id": g.id, "Name": g.name, "Kind": g.kind, "Target": g.target, "Args": g.args, "WorkDir": g.work_dir}))
             .collect();
         let l = self.look;
+        let mut effects: serde_json::Map<String, Value> =
+            self.effects.iter().map(|(id, &n)| (id.clone(), j!(super::fx::EFFECTS[n].0))).collect();
+        for id in &self.cleared {
+            effects.insert(id.clone(), j!(""));
+        }
+        let sources: serde_json::Map<String, Value> =
+            scan::SOURCES.iter().map(|s| (s.0.to_string(), j!(!self.off.contains(s.0)))).collect();
         let v = j!({
+            "effects": effects,
+            "sources": sources,
             "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha,
             "favorites": self.favorites, "cats": cats, "titles": self.own_titles, "manual": manual, "removed": self.removed,
-            "look": { "size": l.size, "shape": l.shape, "effect": l.effect, "titles": l.titles },
+            "look": { "size": l.size, "shape": l.shape, "fx": super::fx::EFFECTS[l.effect].0, "titles": l.titles, "badge": l.badge },
         });
         let _ = std::fs::create_dir_all(dir());
         let _ = std::fs::write(dir().join("user.json"), v.to_string());
