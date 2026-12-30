@@ -11,17 +11,17 @@ Un solo eseguibile portable.
 | Azione | Comando |
 |---|---|
 | Apri / chiudi | Legion R, Vista + Menu, `Ctrl+Alt+G`, icona di notifica |
-| Libreria giochi | Legion L, `Ctrl+Alt+L`, prima voce di Rapide, menu dell'icona di notifica |
+| Libreria giochi | Legion L, `Ctrl+Alt+L`, voce della Home, menu dell'icona di notifica |
 | Cambia scheda | LB / RB, `Q` / `E` |
 | Muoviti e conferma | croce o levetta sinistra, A, frecce, Invio, tocco |
 | Indietro | B, `Esc` |
-| Personalizza Rapide | Y |
+| Personalizza Home | Y |
 
 Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferma.
 
 ## Cosa fa la versione 0.6
 
-- **Rapide** (personalizzabile): libreria, CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
+- **Home** (riordinabile): libreria, CPU, RAM, batteria, modalità energetica di Windows, luminosità, volume, microfono, tastiera, schermata, desktop, attività.
 - **Prestazioni** (Legion Go 83E1, da amministratore): modalità Silenzioso, Bilanciato, Prestazioni, Personalizzato; TDP (SPL, SPPT, FPPT) entro i limiti del firmware; temperatura e ventola; ventola al massimo e ricarica fino all'80% se il firmware li espone.
 - **Schermo**: risoluzione e frequenza, con ripristino automatico dopo 15 secondi senza conferma.
 - **Controller**: mappatura di Y1, Y2, Y3, M2, M3; azioni di Legion L/R e combo con Legion L; prova dei tasti; RGB (con colori netti ed effetto "I miei" sui colori scelti); vibrazione, touchpad, sospensione.
@@ -69,3 +69,10 @@ cargo build --release
 
 I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, da
 [Handheld Daemon](https://github.com/hhd-dev/hhd) e da [LegionGoRemapper](https://github.com/aarron-lee/LegionGoRemapper).
+
+## Novità 0.7
+
+- Due processi: quello sempre attivo non carica la grafica; l'interfaccia esce 20 secondi dopo la chiusura.
+- Mappatura: posteriori, Legion L/R e combo con qualsiasi tasto di tastiera (anche con Ctrl, Alt, Maiusc, Win).
+- Sfondo condiviso fra menu e libreria, anche da immagine.
+- RGB: alternanza fra accento di Windows e colore netto.

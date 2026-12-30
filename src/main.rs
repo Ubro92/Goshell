@@ -19,6 +19,7 @@ mod sys;
 mod task;
 mod ui;
 mod update;
+mod wallpaper;
 mod wmi;
 
 use app::{App, Effect, Nav};
@@ -61,6 +62,7 @@ struct Drawer {
     hwnd: HWND,
     canvas: draw::Canvas,
     theme: ui::Theme,
+    wall: wallpaper::Cache,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -243,6 +245,7 @@ fn run(e: Effect) {
             });
         }
         Effect::OptiFolder(id) => choose_game_folder(&id),
+        Effect::Wallpaper => choose_wallpaper(),
         Effect::Elevate => {
             hide();
             role::tell_resident(role::WM_ELEVATE);
@@ -292,6 +295,26 @@ fn choose_game_folder(id: &str) {
         a.opti_state();
         a.refresh();
     });
+}
+
+fn choose_wallpaper() {
+    let Some(owner) = drawer_hwnd() else { return };
+    let Some(file) = shelf::pick_file(owner, "Immagini|*.jpg;*.jpeg;*.png") else { return };
+    let ok = wallpaper::choose(&file);
+    DRAWER.with(|d| {
+        if let Some(d) = d.borrow_mut().as_mut() {
+            d.wall.clear();
+        }
+    });
+    with_app(|a| {
+        if ok {
+            a.settings.set("bg", wallpaper::IMAGE);
+        } else {
+            a.say("Immagine non copiata");
+        }
+        a.refresh();
+    });
+    shelf::wallpaper_changed();
 }
 
 fn opti_result(r: Result<String, String>) {
@@ -584,6 +607,14 @@ fn shortcut(a: keys::Action) {
         K::Menu => return toggle_drawer(),
         K::Library => return ui_command(role::TOGGLE_LIBRARY),
         K::Thermal => return next_thermal_mode(),
+        K::Press(m, k) => return sys::key(m, k, true),
+        K::Release(m, k) => return sys::key(m, k, false),
+        K::Key(m, k) => {
+            sys::key(m, k, true);
+            // tenuto un attimo: i giochi leggono la tastiera a fotogrammi
+            std::thread::sleep(Duration::from_millis(40));
+            return sys::key(m, k, false);
+        }
         K::Keyboard => &[VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)],
         K::Screenshot => &[VK_LWIN, VK_SNAPSHOT],
         K::Capture => &[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)],
@@ -669,7 +700,7 @@ fn show() {
             return;
         };
         let theme = ui::Theme::new(light, sys::accent(light));
-        DRAWER.with(|d| *d.borrow_mut() = Some(Drawer { hwnd, canvas, theme }));
+        DRAWER.with(|d| *d.borrow_mut() = Some(Drawer { hwnd, canvas, theme, wall: Default::default() }));
         with_app(|a| {
             a.open = true;
             a.message = None;
@@ -737,9 +768,10 @@ fn paint(hwnd: HWND) {
                     scroll: app.scroll,
                     edit_button: app.tab == 0 && app.sub == app::Sub::None,
                     message: app.message.as_ref().map(|m| m.0.as_str()),
+                    background: wallpaper::mode(&app.settings),
                 };
                 unsafe { dr.canvas.rt.BeginDraw() };
-                app.layout = ui::paint(&mut dr.canvas, &dr.theme, &view, size.width, size.height);
+                app.layout = ui::paint(&mut dr.canvas, &dr.theme, &view, &mut dr.wall, size.width, size.height);
                 unsafe {
                     let _ = dr.canvas.rt.EndDraw(None, None);
                 }

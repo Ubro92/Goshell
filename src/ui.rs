@@ -47,27 +47,41 @@ pub enum Id {
     Library,
     Covers,
     LightVivid,
+    LightPulse,
     SleepSet,
     LightMine,
     Map,
-    Back(usize),
     PickBack(usize),
     ResetBack,
     FwSwap,
     Legion,
     Short(usize),
     PickShort(usize),
+    MapPage,
+    PickPad,
+    PickKeys,
+    PickFuncs,
+    /// Modificatore (indice in `keys::MODS`).
+    Mod(usize),
+    /// Tasto della tastiera (codice virtuale).
+    PickKey(u16),
     OptiGame,
     OptiPick(usize),
     OptiProxy,
     OptiInstall,
     OptiRemove,
     OptiFolder,
+    Background,
+    Wallpaper,
 }
 
 pub enum Kind {
     Header,
     Toggle(bool),
+    /// Interruttore con due frecce per spostare la riga.
+    Order(bool),
+    /// Fino a quattro caselle affiancate, per scegliere un tasto.
+    Grid(Vec<(Id, &'static str, bool)>),
     Slider { v: u32, min: u32, max: u32, step: u32, unit: &'static str },
     Seg { options: Vec<&'static str>, sel: Option<usize> },
     /// Riga premibile con un valore a destra.
@@ -116,6 +130,7 @@ impl Item {
             Kind::PadArt { .. } => 214.0,
             Kind::Stats(_) => 58.0,
             Kind::Tiles(_) => 68.0,
+            Kind::Grid(_) => 40.0,
             Kind::Battery { .. } => 138.0,
             _ if !self.desc.is_empty() => 56.0,
             _ => 48.0,
@@ -125,6 +140,7 @@ impl Item {
         match &self.kind {
             Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
+            Kind::Grid(g) => g.len(),
             _ => 1,
         }
     }
@@ -154,7 +170,7 @@ pub struct Layout {
 }
 
 pub const TABS: [(Icon, &str); 6] =
-    [(ic::HOME, "Rapide"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::SPARKLE, "OptiScaler"), (ic::GAMES, "Controller"), (ic::SETTINGS, "Sistema")];
+    [(ic::HOME, "Home"), (ic::SPEED, "Prestazioni"), (ic::DESKTOP, "Schermo"), (ic::SPARKLE, "OptiScaler"), (ic::GAMES, "Controller"), (ic::SETTINGS, "Sistema")];
 
 pub struct Theme {
     pub bg: Color,
@@ -190,13 +206,14 @@ pub struct View<'a> {
     pub scroll: f32,
     pub edit_button: bool,
     pub message: Option<&'a str>,
+    pub background: usize,
 }
 
 const M: f32 = 14.0;
 
-pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> Layout {
+pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::Cache, width: f32, height: f32) -> Layout {
     let mut out = Layout::default();
-    cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, t.bg);
+    crate::wallpaper::paint(cv, t, v.background, wall, width, height);
 
     // schede, fra LB e RB
     let badge = |cv: &mut Canvas, x: f32, s: &str| {
@@ -275,6 +292,18 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                     hit(&mut out, c, first + i, Part::Body);
                 }
             }
+            Kind::Grid(cells) => {
+                let cw = (w - 18.0) / 4.0;
+                for (i, (_, name, on)) in cells.iter().enumerate() {
+                    let c = Rect::new(x + i as f32 * (cw + 6.0), r.y, cw, h);
+                    cv.fill(c, 6.0, if *on { t.ac } else { t.card });
+                    cv.text(name, c, 13.0, *on, Align::Center, if *on { t.on } else { t.tx });
+                    if v.focus == first + i {
+                        cv.stroke(c, 6.0, t.tx, 2.0);
+                    }
+                    hit(&mut out, c, first + i, Part::Body);
+                }
+            }
             Kind::Battery { console: b, left, right } => {
                 cv.fill(r, 6.0, t.card);
                 console(cv, t, r, *b, *left, *right);
@@ -307,7 +336,15 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                 hit(&mut out, r, first, Part::Body);
                 let right = Rect::new(x + w - 150.0, line.y, 138.0, line.h);
                 match &it.kind {
-                    Kind::Toggle(on) => {
+                    Kind::Toggle(on) | Kind::Order(on) => {
+                        if matches!(it.kind, Kind::Order(_)) {
+                            for (i, arrow) in ["↑", "↓"].iter().enumerate() {
+                                let c = Rect::new(x + w - 140.0 + i as f32 * 40.0, r.y + 6.0, 36.0, r.h - 12.0);
+                                cv.fill(c, 6.0, t.ctl);
+                                cv.text(arrow, c, 11.0, false, Align::Center, t.tx);
+                                hit(&mut out, c, first, Part::Seg(i));
+                            }
+                        }
                         let s = Rect::new(x + w - 52.0, r.y + r.h / 2.0 - 10.0, 40.0, 20.0);
                         if *on {
                             cv.fill(s, 10.0, t.ac);
@@ -376,7 +413,7 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
                 }
             }
         }
-        if focused && !matches!(it.kind, Kind::Tiles(_)) {
+        if focused && !matches!(it.kind, Kind::Tiles(_) | Kind::Grid(_)) {
             cv.stroke(r, 6.0, t.tx, 2.0);
         }
     }
@@ -391,7 +428,7 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, width: f32, height: f32) -> L
         let r = Rect::new(M, height - 46.0, width - 2.0 * M, 36.0);
         cv.fill(r, 6.0, t.card);
         cv.icon(ic::EDIT, r.x + 12.0, r.y + 9.0, 18.0, t.tx);
-        cv.text("Personalizza Rapide", Rect::new(r.x + 40.0, r.y, r.w - 80.0, r.h), 13.0, false, Align::Left, t.tx);
+        cv.text("Personalizza Home", Rect::new(r.x + 40.0, r.y, r.w - 80.0, r.h), 13.0, false, Align::Left, t.tx);
         cv.text("Y", Rect::new(r.x + r.w - 34.0, r.y, 22.0, r.h), 12.0, true, Align::Center, t.mut_);
         out.hits.push((r, Hit::Edit));
     }

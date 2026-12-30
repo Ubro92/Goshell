@@ -1,6 +1,6 @@
 [package]
 name = "goshell"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Menu laterale leggero per handheld Windows"
 repository = "https://github.com/Ubro92/Goshell"

@@ -333,6 +333,34 @@ pub fn apply_mode(w: u32, h: u32, hz: u32, keep: bool) -> bool {
 }
 
 // ---------- azioni rapide ----------
+/// Un tasto con i suoi modificatori, premuto o rilasciato. Con lo scan code,
+/// che molti giochi richiedono.
+pub fn key(mods: u8, vk: u16, down: bool) {
+    let mut keys: Vec<u16> = crate::keys::MODS.iter().filter(|m| mods & m.0 != 0).map(|m| m.2).collect();
+    keys.push(vk);
+    if !down {
+        keys.reverse();
+    }
+    let v: Vec<INPUT> = keys
+        .into_iter()
+        .map(|k| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            // frecce, Ins/Canc, Home/Fine, pagine, Win e multimediali sono "estesi"
+            if matches!(k, 0x21..=0x28 | 0x2C..=0x2E | 0x5B | 0xAD..=0xB3) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            if !down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            let scan = unsafe { MapVirtualKeyW(k as u32, MAPVK_VK_TO_VSC) } as u16;
+            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(k), wScan: scan, dwFlags: flags, ..Default::default() } } }
+        })
+        .collect();
+    unsafe {
+        SendInput(&v, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
 pub fn send_keys(keys: &[VIRTUAL_KEY]) {
     let ev = |vk, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,

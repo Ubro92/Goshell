@@ -24,6 +24,8 @@ pub enum Effect {
     OptiInstall(String, std::path::PathBuf, &'static str),
     /// Chiede quale eseguibile avvia il gioco.
     OptiFolder(String),
+    /// Chiede l'immagine di sfondo.
+    Wallpaper,
     /// Riavvia il programma come amministratore.
     Elevate,
     /// Invia le luci fra poco (il trascinamento genera molti eventi).
@@ -40,11 +42,13 @@ pub enum Sub {
     Keep { old: (u32, u32, u32), new: (u32, u32, u32), until: Instant },
     Customize,
     Map,
+    /// Tasto del controller, tasto di tastiera o funzione per la voce `Short`.
+    PickPad(usize),
+    PickKeys(usize),
+    PickFuncs(usize),
     /// Scelta del gioco per OptiScaler.
     OptiGame,
-    /// Scelta dell'azione di un tasto posteriore.
-    Back(usize),
-    /// Scelta dell'azione di un tasto Legion o di una combo.
+    /// Che genere di azione dare a un tasto.
     Short(usize),
 }
 
@@ -65,7 +69,10 @@ pub enum Nav {
     Options,
 }
 
-const QUICK: [(&str, &str, bool); 10] = [
+const MAP_PAGES: [&str; 4] = ["Dietro", "Legion", "Combo", "Prova"];
+
+const QUICK: [(&str, &str, bool); 11] = [
+    ("lib", "Libreria giochi", true),
     ("stats", "Valori in tempo reale", true),
     ("mode", "Modalità energetica", true),
     ("bri", "Luminosità", true),
@@ -125,6 +132,9 @@ pub struct App {
     pub opti_busy: bool,
     /// Riga e scorrimento della mappatura, per ritrovarli dopo una scelta.
     map_at: (usize, f32),
+    /// Pagina della mappatura (indice in `MAP_PAGES`) e modificatori scelti.
+    map_page: usize,
+    mods: u8,
 }
 
 impl App {
@@ -154,6 +164,8 @@ impl App {
             opti_installed: None,
             opti_busy: false,
             map_at: (0, 0.0),
+            map_page: 0,
+            mods: 0,
         }
     }
 
@@ -172,15 +184,14 @@ impl App {
             Sub::Res => "Risoluzione",
             Sub::Hz => "Frequenza",
             Sub::Keep { .. } => "Schermo",
-            Sub::Customize => "Personalizza Rapide",
+            Sub::Customize => "Personalizza Home",
             Sub::Map => "Mappatura tasti",
             Sub::OptiGame => "Scegli il gioco",
-            Sub::Back(i) => lights::BACK[i].0,
-            Sub::Short(i) => keys::SHORTCUTS[i].1,
+            Sub::Short(i) | Sub::PickPad(i) | Sub::PickKeys(i) | Sub::PickFuncs(i) => keys::SHORTCUTS[i].1,
         }
     }
 
-    /// Ordine e visibilità delle voci di Rapide, da "id:1,id:0,...".
+    /// Ordine e visibilità delle voci della Home, da "id:1,id:0,...".
     fn quick(&self) -> Vec<(usize, bool)> {
         let mut out: Vec<(usize, bool)> = vec![];
         for part in self.settings.get("quick").unwrap_or("").split(',') {
@@ -190,6 +201,9 @@ impl App {
                     out.push((i, on == "1"));
                 }
             }
+        }
+        if !out.is_empty() && !out.iter().any(|o| o.0 == 0) {
+            out.insert(0, (0, true));
         }
         for (i, q) in QUICK.iter().enumerate() {
             if !out.iter().any(|o| o.0 == i) {
@@ -206,6 +220,7 @@ impl App {
     fn quick_item(&self, key: &str, out: &mut Vec<Item>) {
         use crate::icons as ic;
         match key {
+            "lib" => out.push(Item::new(Id::Library, Kind::Button("›".into()), "Libreria giochi").icon(ic::GAMES)),
             "stats" => {
                 let mut s = vec![(format!("{}%", self.cpu.percent), "CPU"), (format!("{}%", sys::ram_percent()), "RAM")];
                 if let Some((p, _)) = sys::battery() {
@@ -269,9 +284,9 @@ impl App {
         let mut v = vec![];
         match self.sub {
             Sub::Customize => {
-                v.push(Item::info("A: mostra o nascondi", "Sinistra / destra: sposta su / giù"));
+                v.push(Item::info("A: mostra o nascondi", "Frecce, o sinistra e destra: sposta"));
                 for (n, (i, on)) in self.quick().into_iter().enumerate() {
-                    v.push(Item::new(Id::Quick(n), Kind::Toggle(on), QUICK[i].1));
+                    v.push(Item::new(Id::Quick(n), Kind::Order(on), QUICK[i].1));
                 }
             }
             Sub::Res | Sub::Hz => {
@@ -308,21 +323,33 @@ impl App {
                 }
             }
             Sub::Map => self.mapping(&mut v),
-            Sub::Back(b) => {
+            Sub::Short(s) => self.pick_kind(&mut v, s),
+            Sub::PickPad(s) => {
+                let b = s - keys::BACKS.start;
                 let cur = self.back_action(b);
-                for (n, (name, _)) in lights::REMAP.iter().enumerate() {
+                for (n, (name, _)) in lights::REMAP.iter().enumerate().skip(1) {
                     v.push(Item::new(Id::PickBack(n), Kind::Button(if cur == Some(n) { "✓".into() } else { String::new() }), *name));
                 }
             }
-            Sub::Short(s) => {
+            Sub::PickKeys(s) => {
                 let cur = keys::action(&self.settings, s);
-                for (n, a) in keys::ACTIONS.iter().enumerate() {
+                v.push(Item::header("Insieme a"));
+                v.push(Item::new(Id::None, Kind::Grid(keys::MODS.iter().enumerate().map(|(n, m)| (Id::Mod(n), m.1, self.mods & m.0 != 0)).collect()), ""));
+                for (title, list) in keys::KEYBOARD {
+                    v.push(Item::header(title));
+                    for row in list.chunks(4) {
+                        v.push(Item::new(Id::None, Kind::Grid(row.iter().map(|k| (Id::PickKey(k.0), k.1, cur == keys::Action::Key(self.mods, k.0))).collect()), ""));
+                    }
+                }
+            }
+            Sub::PickFuncs(s) => {
+                let cur = keys::action(&self.settings, s);
+                for (n, a) in keys::ACTIONS.iter().enumerate().skip(1) {
                     v.push(Item::new(Id::PickShort(n), Kind::Button(if cur == a.0 { "✓".into() } else { String::new() }), a.1));
                 }
             }
             Sub::None => match self.tab {
                 0 => {
-                    v.push(Item::new(Id::Library, Kind::Button("›".into()), "Libreria giochi").icon(ic::GAMES));
                     for (i, on) in self.quick() {
                         if on {
                             self.quick_item(QUICK[i].0, &mut v);
@@ -343,6 +370,9 @@ impl App {
                     v.push(Item::new(Id::Autostart, Kind::Toggle(sys::autostart(&self.settings)), "Avvia con Windows").icon(ic::POWER));
                     v.push(Item::new(Id::Combo, Kind::Toggle(self.settings.flag("combo", true)), "Apri con Vista + Menu").desc("Legion L e R si regolano in Controller").icon(ic::GAMES));
                     v.push(Item::new(Id::Update, Kind::Button(format!("v{} ›", crate::update::CURRENT)), "Cerca aggiornamenti").icon(ic::SYNC));
+                    v.push(Item::header("Aspetto"));
+                    v.push(Item::new(Id::Background, Kind::Seg { options: crate::wallpaper::NAMES.to_vec(), sel: Some(crate::wallpaper::mode(&self.settings)) }, "Sfondo di menu e libreria").icon(ic::DESKTOP));
+                    v.push(Item::new(Id::Wallpaper, Kind::Button("›".into()), "Immagine di sfondo").desc("Scegli un file jpg o png").icon(ic::EDIT));
                     v.push(Item::header("Libreria"));
                     v.push(Item::new(Id::Covers, Kind::Toggle(self.settings.flag("covers", true)), "Scarica le copertine").desc("Cerca i titoli mancanti sul negozio Steam").icon(ic::SYNC));
                     v.push(Item::header("Windows"));
@@ -364,7 +394,7 @@ impl App {
     fn controller(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
         v.push(Item::header("Tasti"));
-        v.push(Item::new(Id::Map, Kind::Button("›".into()), "Mappatura tasti").desc("Tasti posteriori, Legion L/R e combo").icon(ic::GAMES));
+        v.push(Item::new(Id::Map, Kind::Button("›".into()), "Mappatura tasti").desc("Posteriori, Legion L/R, combo, tastiera").icon(ic::GAMES));
         let Some(l) = &self.lights else {
             v.push(Item::info("Controller non trovati", "Servono i controller Legion Go collegati"));
             return;
@@ -443,34 +473,87 @@ impl App {
         self.settings.get(&format!("back{b}")).and_then(|v| v.parse().ok()).filter(|&n: &usize| n < lights::REMAP.len())
     }
 
+    /// Cosa fa ora un tasto, a parole.
+    fn assigned(&self, n: usize) -> String {
+        let a = keys::action(&self.settings, n);
+        if keys::BACKS.contains(&n) && a == keys::Action::None {
+            return match self.back_action(n - keys::BACKS.start) {
+                Some(0) | None => "Non assegnato".into(),
+                Some(r) => format!("Controller: {}", lights::REMAP[r].0),
+            };
+        }
+        keys::label(a)
+    }
+
+    fn map_row(&self, v: &mut Vec<Item>, n: usize) {
+        v.push(Item::new(Id::Short(n), Kind::Button(format!("{} ›", self.assigned(n))), keys::SHORTCUTS[n].1));
+    }
+
     fn mapping(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
         let pads = input::state();
         let pressed = pads.map_or(0, |p| p.buttons);
-        v.push(Item::new(Id::None, Kind::PadArt { back: false, pressed }, ""));
-        v.push(Item::new(Id::None, Kind::PadArt { back: true, pressed: 0 }, ""));
-        let names: Vec<&str> = input::NAMES.iter().filter(|n| pressed & n.0 != 0).map(|n| n.1).collect();
-        v.push(Item::info("Prova tasti", match pads {
-            None => "Nessun dato dai controller".into(),
-            Some(_) if names.is_empty() => "Premi un tasto: qui compare il suo nome".into(),
-            Some(_) => names.join(" + "),
-        }));
-        v.push(Item::header("Tasti posteriori"));
-        for (b, (name, ..)) in lights::BACK.iter().enumerate() {
-            let value = self.back_action(b).map_or("Non cambiata", |n| lights::REMAP[n].0);
-            v.push(Item::new(Id::Back(b), Kind::Button(format!("{value} ›")), *name));
-        }
-        v.push(Item::new(Id::ResetBack, Kind::Button(String::new()), "Azzera i tasti posteriori").icon(ic::SYNC));
-        v.push(Item::info("M1 non è rimappabile", "Il comando del controller non lo prevede"));
-        v.push(Item::header("Tasti Legion"));
-        let legion = self.settings.flag("legion", true);
-        v.push(Item::new(Id::Legion, Kind::Toggle(legion), "Gestiti da Goshell").desc("Spegnilo se usi ancora Legion Space"));
-        if legion {
-            for (n, s) in keys::SHORTCUTS.iter().enumerate() {
-                v.push(Item::new(Id::Short(n), Kind::Button(format!("{} ›", keys::label(keys::action(&self.settings, n)))), s.1));
+        v.push(Item::new(Id::MapPage, Kind::Seg { options: MAP_PAGES.to_vec(), sel: Some(self.map_page) }, "Cosa configurare").icon(ic::GAMES));
+        match self.map_page {
+            0 => {
+                v.push(Item::new(Id::None, Kind::PadArt { back: true, pressed: 0 }, ""));
+                v.push(Item::header("Controller sinistro"));
+                keys::BACKS.take(2).for_each(|n| self.map_row(v, n));
+                v.push(Item::header("Controller destro"));
+                keys::BACKS.skip(2).for_each(|n| self.map_row(v, n));
+                v.push(Item::new(Id::ResetBack, Kind::Button(String::new()), "Azzera i tasti posteriori").icon(ic::SYNC));
+            }
+            1 => {
+                v.push(Item::new(Id::None, Kind::PadArt { back: false, pressed }, ""));
+                let legion = self.settings.flag("legion", true);
+                v.push(Item::new(Id::Legion, Kind::Toggle(legion), "Gestiti da Goshell").desc("Spegnilo se usi ancora Legion Space"));
+                if legion {
+                    (0..keys::COMBOS.start).for_each(|n| self.map_row(v, n));
+                }
+                v.push(Item::new(Id::FwSwap, Kind::Toggle(self.settings.flag("fwswap", false)), "Scambia Vista/Menu con Legion").desc("Scambio fatto dal firmware dei controller"));
+            }
+            2 => {
+                v.push(Item::info("Tieni Legion L e premi un tasto", "A, B, X… da soli non si cambiano: servirebbe un driver"));
+                if self.settings.flag("legion", true) {
+                    keys::COMBOS.for_each(|n| self.map_row(v, n));
+                } else {
+                    v.push(Item::info("Combo spente", "Attiva \"Gestiti da Goshell\" nella pagina Legion"));
+                }
+            }
+            _ => {
+                v.push(Item::new(Id::None, Kind::PadArt { back: false, pressed }, ""));
+                let names: Vec<&str> = input::NAMES.iter().filter(|n| pressed & n.0 != 0).map(|n| n.1).collect();
+                v.push(Item::info("Tasto premuto", match pads {
+                    None => "Nessun dato dai controller".into(),
+                    Some(_) if names.is_empty() => "Premi un tasto: qui compare il suo nome".into(),
+                    Some(_) => names.join(" + "),
+                }));
             }
         }
-        v.push(Item::new(Id::FwSwap, Kind::Toggle(self.settings.flag("fwswap", false)), "Scambia Vista/Menu con Legion").desc("Scambio fatto dal firmware dei controller"));
+    }
+
+    fn pick_kind(&self, v: &mut Vec<Item>, s: usize) {
+        use crate::icons as ic;
+        v.push(Item::info("Ora fa", self.assigned(s)));
+        v.push(Item::new(Id::PickShort(0), Kind::Button(String::new()), "Niente").icon(ic::CLOSE));
+        v.push(Item::new(Id::PickKeys, Kind::Button("›".into()), "Un tasto della tastiera").desc("F1–F24, Ins, Home, lettere, con Ctrl, Alt…").icon(ic::KEYBOARD));
+        v.push(Item::new(Id::PickFuncs, Kind::Button("›".into()), "Una funzione").desc("Menu, libreria, screenshot, Alt+Tab…").icon(ic::WINDOWS));
+        if keys::BACKS.contains(&s) {
+            v.push(Item::new(Id::PickPad, Kind::Button("›".into()), "Un tasto del controller").desc("Lo memorizza il controller stesso").icon(ic::GAMES));
+        }
+    }
+
+    /// Salva l'azione di un tasto. Per i posteriori il controller non deve
+    /// mandare anche il suo tasto.
+    fn assign(&mut self, s: usize, a: keys::Action) {
+        if keys::BACKS.contains(&s) {
+            let b = s - keys::BACKS.start;
+            if self.back_action(b).is_some_and(|r| r != 0) && self.remap(b, 0) {
+                self.settings.remove(&format!("back{b}"));
+            }
+        }
+        self.settings.set(keys::SHORTCUTS[s].0, keys::store(a));
+        self.to_map();
     }
 
     fn lighting(&self, v: &mut Vec<Item>) {
@@ -488,13 +571,18 @@ impl App {
         if c.effect < 2 {
             v.push(Item::new(Id::LightAccent, Kind::Toggle(c.accent), "Segui il colore di Windows").icon(ic::DESKTOP));
             if c.accent {
-                v.push(Item::new(Id::LightVivid, Kind::Toggle(c.vivid), "Colori più netti").desc("L'accent a piena saturazione").icon(ic::SUN));
+                if !c.pulsing() {
+                    v.push(Item::new(Id::LightVivid, Kind::Toggle(c.vivid), "Colori più netti").desc("L'accent a piena saturazione").icon(ic::SUN));
+                }
+                if c.effect == 0 {
+                    v.push(Item::new(Id::LightPulse, Kind::Toggle(c.pulse), "Alterna accento e netto").desc("Sfuma di continuo fra le due gradazioni").icon(ic::SYNC));
+                }
             } else {
                 v.push(Item::new(Id::LightColor, Kind::Swatches { colors: &lights::PALETTE, sel: c.color }, "Colore").icon(ic::EDIT));
             }
         }
         v.push(Item::new(Id::LightBri, Kind::Slider { v: c.brightness, min: 0, max: 100, step: 5, unit: "%" }, "Luminosità").icon(ic::SUN));
-        if c.effect > 0 {
+        if c.effect > 0 || c.pulsing() {
             v.push(Item::new(Id::LightSpeed, Kind::Slider { v: c.speed, min: 0, max: 100, step: 5, unit: "%" }, "Velocità").icon(ic::SPEED));
         }
     }
@@ -574,6 +662,7 @@ impl App {
         let count: usize = self.items.iter().map(|i| match &i.kind {
             Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
+            Kind::Grid(g) => g.len(),
             _ => 1,
         }).sum();
         self.focus = self.focus.min(count.saturating_sub(1));
@@ -749,6 +838,8 @@ impl App {
                 self.effects.push(Effect::CheckUpdate);
             }
             Id::Quit => self.effects.push(Effect::Quit),
+            Id::Background => self.pick_segment(id, (crate::wallpaper::mode(&self.settings) + 1) % crate::wallpaper::NAMES.len()),
+            Id::Wallpaper => self.effects.push(Effect::Wallpaper),
             Id::Quick(n) => {
                 let mut q = self.quick();
                 if let Some(e) = q.get_mut(n) {
@@ -795,6 +886,7 @@ impl App {
             Id::OptiProxy => {}
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
+            Id::LightPulse => self.set_light(|c| c.pulse = !c.pulse),
             Id::LightMine => {
                 let i = self.mine_cursor;
                 self.pick_segment(Id::LightMine, i);
@@ -803,34 +895,59 @@ impl App {
                 self.map_at = (0, 0.0);
                 self.set_sub(Sub::Map);
             }
-            Id::Back(b) => {
-                self.map_at = (self.focus, self.scroll);
-                self.set_sub(Sub::Back(b));
-            }
+            Id::MapPage => self.pick_segment(id, (self.map_page + 1) % MAP_PAGES.len()),
             Id::Short(n) => {
                 self.map_at = (self.focus, self.scroll);
                 self.set_sub(Sub::Short(n));
             }
+            Id::PickPad => {
+                if let Sub::Short(s) = self.sub {
+                    self.set_sub(Sub::PickPad(s));
+                }
+            }
+            Id::PickKeys => {
+                if let Sub::Short(s) = self.sub {
+                    self.mods = match keys::action(&self.settings, s) {
+                        keys::Action::Key(m, _) => m,
+                        _ => 0,
+                    };
+                    self.set_sub(Sub::PickKeys(s));
+                }
+            }
+            Id::PickFuncs => {
+                if let Sub::Short(s) = self.sub {
+                    self.set_sub(Sub::PickFuncs(s));
+                }
+            }
+            Id::Mod(n) => self.mods ^= keys::MODS[n].0,
+            Id::PickKey(k) => {
+                if let Sub::PickKeys(s) = self.sub {
+                    self.assign(s, keys::Action::Key(self.mods, k));
+                }
+            }
+            Id::PickShort(n) => {
+                if let Sub::Short(s) | Sub::PickFuncs(s) = self.sub {
+                    // "Niente" toglie anche l'eventuale tasto del controller
+                    self.assign(s, keys::ACTIONS[n].0);
+                }
+            }
             Id::PickBack(n) => {
-                if let Sub::Back(b) = self.sub {
+                if let Sub::PickPad(s) = self.sub {
+                    let b = s - keys::BACKS.start;
                     if self.remap(b, n) {
                         self.settings.set(&format!("back{b}"), n);
+                        self.settings.set(keys::SHORTCUTS[s].0, "none");
                         self.to_map();
                     }
                 }
             }
-            Id::PickShort(n) => {
-                if let Sub::Short(s) = self.sub {
-                    self.settings.set(keys::SHORTCUTS[s].0, keys::ACTIONS[n].2);
-                    self.to_map();
-                }
-            }
             Id::ResetBack => {
                 if (0..lights::BACK.len()).all(|b| self.remap(b, 0)) {
-                    for b in 0..lights::BACK.len() {
+                    for (b, n) in keys::BACKS.enumerate() {
                         self.settings.remove(&format!("back{b}"));
+                        self.settings.remove(keys::SHORTCUTS[n].0);
                     }
-                    self.say("Tasti posteriori senza assegnazione");
+                    self.say("Tasti posteriori azzerati");
                 }
             }
             Id::Legion => {
@@ -904,6 +1021,13 @@ impl App {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
             Id::OptiProxy => self.opti_proxy = i,
+            Id::MapPage => self.map_page = i,
+            Id::Background => {
+                self.settings.set("bg", i);
+                if i == crate::wallpaper::IMAGE && crate::wallpaper::file().is_none() {
+                    self.effects.push(Effect::Wallpaper);
+                }
+            }
             Id::LightMine => {
                 self.mine_cursor = i;
                 // almeno un colore resta sempre scelto
@@ -952,6 +1076,11 @@ impl App {
                     self.activate(t.0);
                 }
             }
+            Kind::Grid(g) => {
+                if let Some(c) = g.get(k) {
+                    self.activate(c.0);
+                }
+            }
             Kind::Seg { options, sel } => {
                 let (id, i) = (item.id, sel.map_or(0, |s| (s + 1) % options.len()));
                 self.pick_segment(id, i);
@@ -968,6 +1097,25 @@ impl App {
         let count = self.layout.focus.len();
         match n {
             Nav::Up | Nav::Down => {
+                // nelle griglie si salta di una riga, restando nella colonna
+                if let Some((row, k)) = self.focused() {
+                    if matches!(self.items.get(row), Some(Item { kind: Kind::Grid(_), .. })) {
+                        let down = matches!(n, Nav::Down);
+                        let next = if down {
+                            self.layout.focus.iter().position(|&(r, _)| r > row)
+                        } else {
+                            self.layout.focus.iter().rposition(|&(r, _)| r < row)
+                        };
+                        if let Some(at) = next {
+                            let target = self.layout.focus[at].0;
+                            let cells: Vec<usize> = (0..count).filter(|&i| self.layout.focus[i].0 == target).collect();
+                            self.focus = cells[k.min(cells.len() - 1)];
+                            self.follow_focus = true;
+                            self.refresh();
+                            return;
+                        }
+                    }
+                }
                 if count > 0 {
                     let d = if matches!(n, Nav::Up) { count - 1 } else { 1 };
                     self.focus = (self.focus + d) % count;
@@ -978,7 +1126,7 @@ impl App {
                 let d = if matches!(n, Nav::Left) { -1 } else { 1 };
                 // nella griglia sinistra/destra spostano il fuoco
                 match self.focused().and_then(|(r, _)| self.items.get(r)) {
-                    Some(Item { kind: Kind::Tiles(_), .. }) => {
+                    Some(Item { kind: Kind::Tiles(_) | Kind::Grid(_), .. }) => {
                         self.focus = (self.focus as i32 + d).clamp(0, count as i32 - 1) as usize;
                     }
                     _ => self.adjust(d),
@@ -988,7 +1136,8 @@ impl App {
             Nav::Back => match self.sub {
                 Sub::None => self.effects.push(Effect::Hide),
                 Sub::Keep { .. } => self.cancel_keep(),
-                Sub::Back(_) | Sub::Short(_) => self.to_map(),
+                Sub::Short(_) => self.to_map(),
+                Sub::PickPad(s) | Sub::PickKeys(s) | Sub::PickFuncs(s) => self.set_sub(Sub::Short(s)),
                 _ => self.set_sub(Sub::None),
             },
             Nav::PrevTab => return self.set_tab(self.tab + ui::TABS.len() - 1),
@@ -1012,7 +1161,11 @@ impl App {
         let Some(item) = self.items.get(row) else { return };
         let id = item.id;
         match part {
-            Part::Seg(i) => self.pick_segment(id, i),
+            Part::Seg(i) => match id {
+                // frecce delle righe riordinabili
+                Id::Quick(_) => self.adjust(if i == 0 { -1 } else { 1 }),
+                _ => self.pick_segment(id, i),
+            },
             Part::Slider => {
                 if let Kind::Slider { min, max, step, .. } = item.kind {
                     let raw = frac.clamp(0.0, 1.0) * (max - min) as f32;

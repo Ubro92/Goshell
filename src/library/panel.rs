@@ -35,6 +35,7 @@ pub enum Act {
     Titles,
     Effect,
     Background,
+    Wallpaper,
     Sort,
     Add,
     Refresh,
@@ -68,7 +69,7 @@ pub fn cycle(look: &mut Look, a: Act, d: i32) {
         Act::Size => step(&mut look.size, data::SIZES.len()),
         Act::Shape => step(&mut look.shape, data::SHAPES.len()),
         Act::Effect => step(&mut look.effect, data::EFFECTS.len()),
-        Act::Background => step(&mut look.background, data::BACKGROUNDS.len()),
+        Act::Background => step(&mut look.background, crate::wallpaper::NAMES.len()),
         Act::Titles => look.titles = !look.titles,
         _ => {}
     }
@@ -101,7 +102,8 @@ pub fn rows(p: &Panel, d: &Data, game: Option<&Game>) -> Vec<Row> {
                 row("Formato", data::SHAPES[l.shape].0, Act::Shape),
                 row("Titoli sotto le copertine", yes(l.titles), Act::Titles),
                 row("Effetto sul gioco scelto", data::EFFECTS[l.effect], Act::Effect),
-                row("Sfondo", data::BACKGROUNDS[l.background], Act::Background),
+                row("Sfondo (menu e libreria)", crate::wallpaper::NAMES[l.background], Act::Background),
+                row("Immagine di sfondo", "scegli ›", Act::Wallpaper),
                 row("Ordine", if d.alpha { "Alfabetico" } else { "Ultimi giocati" }, Act::Sort),
                 row("Aggiungi un gioco", "›", Act::Add),
                 row("Cerca di nuovo i giochi", "", Act::Refresh),

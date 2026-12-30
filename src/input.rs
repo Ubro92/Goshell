@@ -24,7 +24,7 @@ pub const BACK1: u32 = 1 << 10;
 pub const NAMES: [(u32, &str); 15] = [
     (LEGION_L, "Legion L"), (LEGION_R, "Legion R"), (VIEW, "Vista"), (MENU, "Menu"),
     (A, "A"), (B, "B"), (X, "X"), (Y, "Y"), (LB, "LB"), (RB, "RB"),
-    (BACK1, "Post. 1"), (BACK1 << 1, "Post. 2"), (BACK1 << 2, "Post. 3"), (BACK1 << 3, "Post. 4"), (BACK1 << 4, "Post. 5"),
+    (BACK1, "Y1"), (BACK1 << 1, "Y2"), (BACK1 << 2, "Y3"), (BACK1 << 3, "M2"), (BACK1 << 4, "M3"),
 ];
 
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
@@ -101,8 +101,9 @@ pub fn start(main: HWND, message: u32) {
                 }
                 std::thread::sleep(Duration::from_millis(15));
             }
+            // controller sparito: si rilasciano i tasti rimasti premuti
+            publish(Report::default(), main, message);
             SEEN.store(false, Ordering::Relaxed);
-            BUTTONS.store(0, Ordering::Relaxed);
         }
         std::thread::sleep(Duration::from_secs(5));
     });

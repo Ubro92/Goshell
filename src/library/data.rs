@@ -44,7 +44,6 @@ pub struct Look {
 pub const SIZES: [(&str, f32); 3] = [("Medie", 148.0), ("Grandi", 190.0), ("Piccole", 118.0)];
 pub const SHAPES: [(&str, f32); 2] = [("Verticali", 1.5), ("Quadrate", 1.0)];
 pub const EFFECTS: [&str; 4] = ["Zoom", "Respiro", "Bagliore", "Nessuno"];
-pub const BACKGROUNDS: [&str; 3] = ["Tema", "Nero", "Tinta accent"];
 
 fn manual_game(m: &Value) -> Option<Game> {
     let g = Game {
@@ -157,7 +156,7 @@ impl Data {
             size: n("size", SIZES.len()),
             shape: n("shape", SHAPES.len()),
             effect: n("effect", EFFECTS.len()),
-            background: n("background", BACKGROUNDS.len()),
+            background: 0,
             titles: u["look"]["titles"].as_bool().unwrap_or(false),
         };
     }
@@ -174,7 +173,7 @@ impl Data {
         let v = j!({
             "hidden": self.hidden, "shown": shown, "recent": self.recent, "alpha": self.alpha,
             "favorites": self.favorites, "cats": cats, "titles": self.own_titles, "manual": manual, "removed": self.removed,
-            "look": { "size": l.size, "shape": l.shape, "effect": l.effect, "background": l.background, "titles": l.titles },
+            "look": { "size": l.size, "shape": l.shape, "effect": l.effect, "titles": l.titles },
         });
         let _ = std::fs::create_dir_all(dir());
         let _ = std::fs::write(dir().join("user.json"), v.to_string());

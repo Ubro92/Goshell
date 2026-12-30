@@ -60,11 +60,13 @@ pub struct Config {
     pub vivid: bool,
     /// Colori dell'effetto "I miei": un bit per voce di `PALETTE`.
     pub mine: u32,
+    /// Oscilla fra l'accento di Windows e la sua versione netta.
+    pub pulse: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { on: true, effect: 0, accent: true, color: 5, brightness: 60, speed: 50, vivid: true, mine: 0b100100001 }
+        Config { on: true, effect: 0, accent: true, color: 5, brightness: 60, speed: 50, vivid: true, mine: 0b100100001, pulse: false }
     }
 }
 
@@ -83,6 +85,7 @@ impl Config {
         Some(Config {
             vivid: v.get(6).map_or(d.vivid, |&x| x != 0),
             mine: v.get(7).copied().unwrap_or(d.mine),
+            pulse: v.get(8).is_some_and(|&x| x != 0),
             on: on != 0,
             effect: (effect as usize).min(EFFECTS.len() - 1),
             accent: accent != 0,
@@ -92,7 +95,7 @@ impl Config {
         })
     }
     fn text(&self) -> String {
-        format!("{},{},{},{},{},{},{},{}", self.on as u8, self.effect, self.accent as u8, self.color, self.brightness, self.speed, self.vivid as u8, self.mine)
+        format!("{},{},{},{},{},{},{},{},{}", self.on as u8, self.effect, self.accent as u8, self.color, self.brightness, self.speed, self.vivid as u8, self.mine, self.pulse as u8)
     }
     pub fn save(&self, s: &mut Settings) {
         s.set("light", self.text());
@@ -108,11 +111,24 @@ impl Config {
     }
 
     pub fn animated(&self) -> bool {
-        self.on && self.effect == CYCLE
+        self.on && (self.effect == CYCLE || self.pulsing())
+    }
+
+    pub fn pulsing(&self) -> bool {
+        self.pulse && self.accent && self.effect == 0
     }
 
     /// Colore di "I miei" dopo `t` secondi: sfuma da un colore scelto al successivo.
     pub fn cycle(&self, t: f32) -> (u8, u8, u8) {
+        if self.pulsing() {
+            let base = sys::accent_base();
+            let crisp = vivid(base);
+            let step = 8.0 - 7.4 * self.speed as f32 / 100.0;
+            // andata e ritorno morbidi, senza scatti agli estremi
+            let k = 0.5 - 0.5 * (t / step * std::f32::consts::PI).cos();
+            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k).round() as u8;
+            return (mix(base.0, crisp.0), mix(base.1, crisp.1), mix(base.2, crisp.2));
+        }
         let list: Vec<(u8, u8, u8)> = (0..PALETTE.len()).filter(|i| self.mine & 1 << i != 0).map(|i| PALETTE[i]).collect();
         match list.len() {
             0 => self.rgb(),
@@ -360,7 +376,7 @@ mod tests {
 
     #[test]
     fn config_round_trip_and_clamp() {
-        let c = Config { on: false, effect: 2, accent: false, color: 7, brightness: 35, speed: 90, vivid: false, mine: 5 };
+        let c = Config { on: false, effect: 2, accent: false, color: 7, brightness: 35, speed: 90, vivid: false, mine: 5, pulse: true };
         assert_eq!(Config::parse(&c.text()), Some(c));
         assert_eq!(Config::parse("1,9,1,99,500,500").map(|c| (c.effect, c.color, c.brightness, c.speed)), Some((4, 9, 100, 100)));
         assert_eq!(vivid((96, 165, 250)).2, 255);

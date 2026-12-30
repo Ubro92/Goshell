@@ -70,6 +70,7 @@ struct Library {
     /// Pulsanti in basso, per il tocco.
     hints: Vec<(Rect, Nav)>,
     start: Instant,
+    wall: crate::wallpaper::Cache,
 }
 
 thread_local! {
@@ -158,13 +159,14 @@ pub fn open(download: bool, drawer: Option<HWND>) {
             return;
         };
         let light = sys::light_theme();
-        let data = Data::load();
+        let mut data = Data::load();
+        data.look.background = crate::wallpaper::mode(&crate::settings::Settings::load());
         let mut games = data::load_cache();
         data.arrange(&mut games);
         let library = Library {
             hwnd, canvas, theme: ui::Theme::new(light, sys::accent(light)), data, shown: Data::shown(), games,
             filter: "all".into(), focus: 0, scroll: 0.0, follow: false, columns: 1, images: HashMap::new(),
-            tiles: vec![], chips: vec![], max_scroll: 0.0, download, previous, panel: None, rows: vec![], hints: vec![], start: Instant::now(),
+            tiles: vec![], chips: vec![], max_scroll: 0.0, download, previous, panel: None, rows: vec![], hints: vec![], start: Instant::now(), wall: Default::default(),
         };
         LIB.with(|l| *l.borrow_mut() = Some(library));
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -389,6 +391,30 @@ fn set_cover(id: &str, file: Option<&str>) -> bool {
     std::fs::copy(file, dir.join(format!("{name}.{e}"))).is_ok()
 }
 
+/// L'immagine di sfondo è stata cambiata dal menu.
+pub fn wallpaper_changed() {
+    with(|l| {
+        l.wall.clear();
+        l.data.look.background = crate::wallpaper::IMAGE;
+    });
+    redraw();
+}
+
+fn pick_wallpaper() {
+    let Some(file) = window().and_then(|w| pick_file(w, "Immagini|*.jpg;*.jpeg;*.png")) else { return };
+    if crate::wallpaper::choose(&file) {
+        with(|l| {
+            l.wall.clear();
+            l.data.look.background = crate::wallpaper::IMAGE;
+            save_background(l);
+        });
+    }
+}
+
+fn save_background(l: &Library) {
+    crate::settings::Settings::load().set("bg", l.data.look.background);
+}
+
 fn add_game() {
     let Some(path) = window().and_then(|w| pick_file(w, "Programmi e collegamenti|*.exe;*.lnk;*.bat;*.url")) else { return };
     with(|l| {
@@ -438,6 +464,7 @@ fn act(a: Act) {
                 fetch_covers(l);
             });
         }
+        Act::Wallpaper => pick_wallpaper(),
         Act::Add => {
             with(|l| l.panel = None);
             add_game();
@@ -528,6 +555,7 @@ fn apply(l: &mut Library, a: Act, id: &str) {
         }
         Act::Size | Act::Shape | Act::Effect | Act::Background | Act::Titles => {
             panel::cycle(&mut l.data.look, a, 1);
+            save_background(l);
             l.images.clear();
             l.follow = true;
             l.save();
@@ -557,6 +585,7 @@ fn panel_nav(n: Nav) {
                 let a = list.get(p.focus)?.2;
                 if look_key(a) {
                     panel::cycle(&mut l.data.look, a, if matches!(n, Nav::Left) { -1 } else { 1 });
+                    save_background(l);
                     l.images.clear();
                     l.follow = true;
                     l.save();
@@ -756,15 +785,7 @@ fn draw(l: &mut Library, width: f32, height: f32) -> bool {
 
     let cv = &mut l.canvas;
     let t = &l.theme;
-    let bg = match look.background {
-        1 => Color::rgb(0, 0, 0),
-        2 => {
-            let mix = |a: u8, b: u8| (a as u32 * 82 + b as u32 * 18) as u32 / 100;
-            Color::rgb(mix(t.bg.0, t.ac.0) as u8, mix(t.bg.1, t.ac.1) as u8, mix(t.bg.2, t.ac.2) as u8)
-        }
-        _ => t.bg,
-    };
-    cv.fill(Rect::new(0.0, 0.0, width, height), 0.0, bg);
+    crate::wallpaper::paint(cv, t, look.background, &mut l.wall, width, height);
 
     // barra degli store, fra LB e RB
     l.chips.clear();
