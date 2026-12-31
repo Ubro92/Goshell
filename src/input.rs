@@ -88,19 +88,28 @@ pub fn start(main: HWND, message: u32) {
         let found = devices.into_iter().find(|d| (0..20).any(|_| d.read(100).and_then(|r| parse(&r)).is_some()));
         if let Some(d) = found {
             let mut silent = 0;
+            let mut mouse = crate::gyro::Driver::default();
             while silent < 5 {
-                d.flush();
+                // il giroscopio vuole ogni rapporto; altrimenti basta l'ultimo
+                let fast = crate::gyro::active();
+                if !fast {
+                    d.flush();
+                }
                 match d.read(1000) {
                     Some(r) => {
                         silent = 0;
+                        mouse.feed(&r);
                         if let Some(r) = parse(&r) {
                             publish(r, main, message);
                         }
                     }
                     None => silent += 1,
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                if !fast {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
             }
+            mouse.lost();
             // controller sparito: si rilasciano i tasti rimasti premuti
             publish(Report::default(), main, message);
             SEEN.store(false, Ordering::Relaxed);

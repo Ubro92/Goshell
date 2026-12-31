@@ -14,6 +14,7 @@ mod optiscaler;
 mod pad;
 mod role;
 mod settings;
+mod gyro;
 mod svg;
 mod sys;
 mod task;
@@ -970,7 +971,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_HOTKEY => ui_command(role::TOGGLE_MENU),
         WM_SHOWDRAWER => ui_command(role::SHOW_MENU),
         role::WM_UI_CMD => ui_execute(wp.0),
-        role::WM_RELOAD => with_app(|a| a.settings.reload()),
+        role::WM_RELOAD => with_app(|a| {
+            a.settings.reload();
+            if !role::is_ui() {
+                gyro::configure(&a.settings);
+            }
+        }),
         role::WM_LIGHTS => {
             with_app(|a| a.settings.reload());
             SetTimer(hwnd, TIMER_LIGHTS, 20, None);
@@ -1094,6 +1100,7 @@ fn main() {
         }
         add_tray(main);
         apply_fan();
+        with_app(|a| gyro::configure(&a.settings));
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
         SetTimer(main, TIMER_PAD, 100, None);

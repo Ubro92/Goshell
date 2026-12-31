@@ -50,7 +50,6 @@ const SET_GYRO: u8 = 0x0E;
 const GYRO_OUTPUT: u8 = 0x02;
 const GYRO_MAP: u8 = 0x03;
 const GYRO_TRIGGER: u8 = 0x05;
-pub const GYRO_TARGETS: [&str; 3] = ["Spento", "Levetta S", "Levetta D"];
 /// Quando il giroscopio agisce: (nome, codice del tasto; 0 = sempre).
 pub const GYRO_HOLD: [(&str, u8); 5] = [("Sempre", 0x00), ("LT", 0x17), ("RT", 0x19), ("LB", 0x16), ("RB", 0x18)];
 
@@ -346,6 +345,21 @@ impl Lights {
         self.confirmed && request_to(&self.dev, SIDES[side], SET_GYRO, sub, data).is_some_and(|d| d.first() == Some(&0))
     }
 
+    /// Sensori di movimento accesi (`FEATURE_IMU_ENABLE` del driver Linux).
+    pub fn imu(&self, side: usize) -> Option<bool> {
+        if !self.confirmed {
+            return None;
+        }
+        match request_to(&self.dev, SIDES[side], 0x03, 0x05, &[])?.first()? {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        }
+    }
+    pub fn set_imu(&self, side: usize, on: bool) -> bool {
+        self.confirmed && request_to(&self.dev, SIDES[side], 0x04, 0x05, &[if on { 1 } else { 2 }]).is_some()
+    }
+
     pub fn set_gyro_target(&self, side: usize, target: usize) -> bool {
         self.gyro_set(side, GYRO_OUTPUT, &[target.min(2) as u8 + 1])
     }
@@ -438,12 +452,13 @@ pub fn report() -> String {
                 s += &format!("Stato letto: {c:?}\r\n");
             }
             s += &format!("{:?}\r\n", l.controls());
+            s += &format!("Sensori di movimento: sinistro {:?}, destro {:?}\r\n", l.imu(0), l.imu(1));
         }
     }
     // un rapporto di ingresso per collezione, per controllare tasti e cariche
     for i in list.iter().filter(|i| i.usage_page == USAGE_PAGE && i.input_len >= 24) {
         if let Some(r) = Dev::open(i).and_then(|d| d.read(300)) {
-            let hex: Vec<String> = r.iter().take(32).map(|b| format!("{b:02X}")).collect();
+            let hex: Vec<String> = r.iter().take(64).map(|b| format!("{b:02X}")).collect();
             s += &format!("Ingresso {:04X}: {}\r\n", i.pid, hex.join(" "));
         }
     }

@@ -82,6 +82,17 @@ pub enum Id {
     OptiFolder,
     Background,
     Wallpaper,
+    Clip,
+    Record,
+    QuickPanel,
+    Notifications,
+    Project,
+    WinSettings,
+    CloseApp,
+    GyroMouse,
+    GyroOn,
+    /// Riga della personalizzazione dei tasti rapidi.
+    Tile(usize),
 }
 
 pub enum Kind {
@@ -99,7 +110,8 @@ pub enum Kind {
     Stats(Vec<(String, &'static str)>),
     /// Grafico della curva della ventola: percentuali a 10, 20 ... 100 °C.
     Curve(Vec<u32>),
-    Tiles(Vec<(Id, Icon, &'static str)>),
+    /// (azione, icona, nome, acceso).
+    Tiles(Vec<(Id, Icon, &'static str, bool)>),
     Battery { console: Option<(u32, bool)>, left: Option<u8>, right: Option<u8> },
     /// Disegno della Legion Go (fronte o retro); i tasti premuti si accendono.
     PadArt { back: bool, pressed: u32 },
@@ -314,12 +326,13 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::
                 }
             }
             Kind::Tiles(tiles) => {
-                let cw = (w - 6.0 * (tiles.len() as f32 - 1.0)) / tiles.len() as f32;
-                for (i, (_, icon, name)) in tiles.iter().enumerate() {
+                let cw = (w - 18.0) / 4.0;
+                for (i, (_, icon, name, on)) in tiles.iter().enumerate() {
                     let c = Rect::new(x + i as f32 * (cw + 6.0), r.y, cw, h);
-                    cv.fill(c, 6.0, t.card);
-                    cv.icon(icon, c.x + cw / 2.0 - 10.0, c.y + 13.0, 20.0, t.tx);
-                    cv.text(name, Rect::new(c.x, c.y + 40.0, cw, 20.0), 12.0, false, Align::Center, t.tx);
+                    let ink = if *on { t.on } else { t.tx };
+                    cv.fill(c, 6.0, if *on { t.ac } else { t.card });
+                    cv.icon(icon, c.x + cw / 2.0 - 10.0, c.y + 13.0, 20.0, ink);
+                    cv.text(name, Rect::new(c.x, c.y + 40.0, cw, 20.0), 12.0, false, Align::Center, ink);
                     if v.focus == first + i {
                         cv.stroke(c, 6.0, t.tx, 2.0);
                     }

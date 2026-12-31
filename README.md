@@ -70,6 +70,11 @@ cargo build --release
 I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, da
 [Handheld Daemon](https://github.com/hhd-dev/hhd) e da [LegionGoRemapper](https://github.com/aarron-lee/LegionGoRemapper).
 
+## Novità 0.11
+
+- Giroscopio: interruttore acceso/spento e nuova modalità «Mouse», gestita da Goshell.
+- Home: muto e microfono fra i tasti rapidi, che ora si scelgono e riordinano; nuovi: mouse gyro, ritaglio, registra, Wi-Fi e BT, notifiche, proietta, impostazioni, chiudi app.
+
 ## Novità 0.10
 
 - Curva ventola (scheda Prestazioni): profili Silenziosa, Standard, Fresca e Mia, grafico e modifica punto per punto, con minimi di sicurezza alle alte temperature.

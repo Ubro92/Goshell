@@ -1,5 +1,6 @@
 //! Stato dell'applicazione e risposta ai comandi. Niente chiamate che rientrino nella
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
+use crate::gyro;
 use crate::input;
 use crate::library::{self, data::Data, scan::Game};
 use crate::optiscaler;
@@ -70,21 +71,62 @@ pub enum Nav {
     Options,
 }
 
+const GYRO_MODES: [&str; 3] = ["Mouse", "Levetta S", "Levetta D"];
+
 const MAP_PAGES: [&str; 4] = ["Dietro", "Legion", "Combo", "Prova"];
 
-const QUICK: [(&str, &str, bool); 11] = [
+const QUICK: [(&str, &str, bool); 9] = [
     ("lib", "Libreria giochi", true),
     ("stats", "Valori in tempo reale", true),
+    ("keys", "Tasti rapidi", true),
     ("mode", "Modalità energetica", true),
     ("bri", "Luminosità", true),
     ("vol", "Volume", true),
-    ("mute", "Audio muto", true),
-    ("mic", "Microfono", true),
-    ("keys", "Tasti rapidi", true),
     ("res", "Risoluzione", false),
     ("hz", "Frequenza", false),
     ("batt", "Disegno e batteria", true),
 ];
+
+/// Tasti rapidi della Home: (chiave, nome, presente all'inizio).
+const TILES: [(&str, &str, bool); 14] = [
+    ("mute", "Muto", true),
+    ("mic", "Microfono", true),
+    ("gyro", "Mouse gyro", true),
+    ("keyboard", "Tastiera", true),
+    ("shot", "Schermata", true),
+    ("clip", "Ritaglio", true),
+    ("desktop", "Desktop", true),
+    ("tasks", "Attività", true),
+    ("record", "Registra", false),
+    ("panel", "Wi-Fi e BT", false),
+    ("notif", "Notifiche", false),
+    ("project", "Proietta", false),
+    ("winset", "Impostazioni", false),
+    ("close", "Chiudi app", false),
+];
+
+/// Ordine e visibilità da "chiave:1,chiave:0,..."; le voci mai salvate vanno in fondo.
+fn ordered(saved: &str, list: &[(&str, &str, bool)]) -> Vec<(usize, bool)> {
+    let mut out: Vec<(usize, bool)> = vec![];
+    for part in saved.split(',') {
+        let Some((id, on)) = part.split_once(':') else { continue };
+        if let Some(i) = list.iter().position(|q| q.0 == id) {
+            if !out.iter().any(|o| o.0 == i) {
+                out.push((i, on == "1"));
+            }
+        }
+    }
+    for (i, q) in list.iter().enumerate() {
+        if !out.iter().any(|o| o.0 == i) {
+            out.push((i, q.2));
+        }
+    }
+    out
+}
+
+fn joined(q: &[(usize, bool)], list: &[(&str, &str, bool)]) -> String {
+    q.iter().map(|&(i, on)| format!("{}:{}", list[i].0, on as u8)).collect::<Vec<_>>().join(",")
+}
 
 fn windows_mode() -> Item {
     Item::new(Id::PowerMode, Kind::Seg { options: sys::POWER_MODES.iter().map(|m| m.0).collect(), sel: sys::power_mode() }, "Modalità energetica Windows").icon(crate::icons::LEAF)
@@ -144,6 +186,7 @@ pub struct App {
 
 impl App {
     pub fn new(settings: Settings) -> Self {
+        let gyro_side = settings.get("gyro_side").and_then(|v| v.parse().ok()).filter(|&s| s < 2).unwrap_or(1);
         App {
             settings,
             effects: vec![],
@@ -163,7 +206,7 @@ impl App {
             light: Default::default(),
             controls: Default::default(),
             gyro: None,
-            gyro_side: 1,
+            gyro_side,
             mine_cursor: 0,
             opti_games: vec![],
             opti_game: 0,
@@ -200,30 +243,49 @@ impl App {
         }
     }
 
-    /// Ordine e visibilità delle voci della Home, da "id:1,id:0,...".
+    /// Ordine e visibilità delle voci della Home.
     fn quick(&self) -> Vec<(usize, bool)> {
-        let mut out: Vec<(usize, bool)> = vec![];
-        for part in self.settings.get("quick").unwrap_or("").split(',') {
-            let Some((id, on)) = part.split_once(':') else { continue };
-            if let Some(i) = QUICK.iter().position(|q| q.0 == id) {
-                if !out.iter().any(|o| o.0 == i) {
-                    out.push((i, on == "1"));
-                }
-            }
-        }
-        if !out.is_empty() && !out.iter().any(|o| o.0 == 0) {
+        let saved = self.settings.get("quick").unwrap_or("");
+        let mut out = ordered(saved, &QUICK);
+        // chi ha un ordine salvato senza la libreria la ritrova in cima
+        if !saved.is_empty() && !saved.split(',').any(|p| p.starts_with("lib:")) {
+            out.retain(|o| o.0 != 0);
             out.insert(0, (0, true));
-        }
-        for (i, q) in QUICK.iter().enumerate() {
-            if !out.iter().any(|o| o.0 == i) {
-                out.push((i, q.2));
-            }
         }
         out
     }
     fn save_quick(&mut self, q: &[(usize, bool)]) {
-        let s: Vec<String> = q.iter().map(|&(i, on)| format!("{}:{}", QUICK[i].0, on as u8)).collect();
-        self.settings.set("quick", s.join(","));
+        self.settings.set("quick", joined(q, &QUICK));
+    }
+    fn tiles(&self) -> Vec<(usize, bool)> {
+        ordered(self.settings.get("tiles").unwrap_or(""), &TILES)
+    }
+
+    fn tile(&self, key: &str) -> Option<(Id, ui::Icon, &'static str, bool)> {
+        use crate::icons as ic;
+        Some(match key {
+            "mute" => {
+                let m = sys::muted(false)?;
+                (Id::Mute, if m { ic::MUTE } else { ic::SPEAKER }, "Muto", m)
+            }
+            "mic" => {
+                let m = sys::muted(true)?;
+                (Id::Mic, if m { ic::MIC_OFF } else { ic::MIC }, "Microfono", !m)
+            }
+            "gyro" => (Id::GyroMouse, ic::CURSOR, "Mouse gyro", self.settings.flag("gyro_mouse", false)),
+            "keyboard" => (Id::Keyboard, ic::KEYBOARD, "Tastiera", false),
+            "shot" => (Id::Screenshot, ic::CAMERA, "Schermata", false),
+            "clip" => (Id::Clip, ic::CUT, "Ritaglio", false),
+            "desktop" => (Id::Desktop, ic::FULLSCREEN, "Desktop", false),
+            "tasks" => (Id::Tasks, ic::WINDOWS, "Attività", false),
+            "record" => (Id::Record, ic::RECORD, "Registra", false),
+            "panel" => (Id::QuickPanel, ic::OPTIONS, "Wi-Fi e BT", false),
+            "notif" => (Id::Notifications, ic::ALERT, "Notifiche", false),
+            "project" => (Id::Project, ic::PROJECT, "Proietta", false),
+            "winset" => (Id::WinSettings, ic::SETTINGS, "Impostazioni", false),
+            "close" => (Id::CloseApp, ic::CLOSE, "Chiudi app", false),
+            _ => return None,
+        })
     }
 
     fn quick_item(&self, key: &str, out: &mut Vec<Item>) {
@@ -251,26 +313,12 @@ impl App {
                     out.push(Item::new(Id::Volume, Kind::Slider { v, min: 0, max: 100, step: 5, unit: "%" }, "Volume").icon(ic::SPEAKER));
                 }
             }
-            "mute" => {
-                if let Some(m) = sys::muted(false) {
-                    out.push(Item::new(Id::Mute, Kind::Toggle(m), "Audio muto").icon(ic::MUTE));
+            "keys" => {
+                let tiles: Vec<_> = self.tiles().into_iter().filter(|t| t.1).filter_map(|t| self.tile(TILES[t.0].0)).collect();
+                for row in tiles.chunks(4) {
+                    out.push(Item::new(Id::None, Kind::Tiles(row.to_vec()), ""));
                 }
             }
-            "mic" => {
-                if let Some(m) = sys::muted(true) {
-                    out.push(Item::new(Id::Mic, Kind::Toggle(!m), "Microfono").icon(ic::SPEAKER));
-                }
-            }
-            "keys" => out.push(Item::new(
-                Id::None,
-                Kind::Tiles(vec![
-                    (Id::Keyboard, ic::KEYBOARD, "Tastiera"),
-                    (Id::Screenshot, ic::CAMERA, "Schermata"),
-                    (Id::Desktop, ic::FULLSCREEN, "Desktop"),
-                    (Id::Tasks, ic::WINDOWS, "Attività"),
-                ]),
-                "",
-            )),
             "res" | "hz" => {
                 if let Some(m) = sys::current_mode() {
                     out.push(if key == "res" {
@@ -296,6 +344,10 @@ impl App {
                 v.push(Item::info("A: mostra o nascondi", "Frecce, o sinistra e destra: sposta"));
                 for (n, (i, on)) in self.quick().into_iter().enumerate() {
                     v.push(Item::new(Id::Quick(n), Kind::Order(on), QUICK[i].1));
+                }
+                v.push(Item::header("Tasti rapidi"));
+                for (n, (i, on)) in self.tiles().into_iter().enumerate() {
+                    v.push(Item::new(Id::Tile(n), Kind::Order(on), TILES[i].1));
                 }
             }
             Sub::Res | Sub::Hz => {
@@ -441,19 +493,68 @@ impl App {
             v.push(Item::info("Non disponibile", "Serve il firmware 2025 dei controller"));
             return;
         }
+        let mode = self.gyro_mode();
+        v.push(Item::new(Id::GyroOn, Kind::Toggle(mode.is_some()), "Giroscopio").icon(ic::POWER));
         v.push(Item::new(Id::GyroSide, Kind::Seg { options: vec!["Sinistro", "Destro"], sel: Some(self.gyro_side) }, "Controller").icon(ic::GAMES));
         let Some(g) = self.gyro else {
             v.push(Item::info("Il giroscopio non risponde", "Controller acceso e in modalità Gamepad (non FPS)"));
             return;
         };
-        v.push(Item::new(Id::GyroTarget, Kind::Seg { options: lights::GYRO_TARGETS.to_vec(), sel: Some(g.target) }, "Muove").icon(ic::SYNC));
-        if g.target > 0 {
-            let holds = lights::GYRO_HOLD.iter().map(|h| h.0).collect();
-            v.push(Item::new(Id::GyroHold, Kind::Seg { options: holds, sel: Some(g.hold) }, "Attivo tenendo premuto").icon(ic::GAMES));
-            v.push(Item::new(Id::GyroSens, Kind::Slider { v: g.sensitivity, min: 1, max: 100, step: 5, unit: "" }, "Sensibilità").icon(ic::SPEED));
-            v.push(Item::new(Id::GyroInvertX, Kind::Toggle(g.invert_x), "Inverti orizzontale").icon(ic::SYNC));
-            v.push(Item::new(Id::GyroInvertY, Kind::Toggle(g.invert_y), "Inverti verticale").icon(ic::SYNC));
+        v.push(Item::new(Id::GyroTarget, Kind::Seg { options: GYRO_MODES.to_vec(), sel: mode }, "Muove").icon(ic::SYNC));
+        let Some(mode) = mode else { return };
+        // il mouse lo gestisce Goshell, le levette il firmware: ognuno ha i suoi valori
+        let (hold, sensitivity, invert_x, invert_y) = if mode == 0 {
+            let c = gyro::Config::load(&self.settings);
+            (c.hold, c.sensitivity, c.invert_x, c.invert_y)
+        } else {
+            (g.hold, g.sensitivity, g.invert_x, g.invert_y)
+        };
+        let holds = lights::GYRO_HOLD.iter().map(|h| h.0).collect();
+        v.push(Item::new(Id::GyroHold, Kind::Seg { options: holds, sel: Some(hold) }, "Attivo tenendo premuto").icon(ic::GAMES));
+        v.push(Item::new(Id::GyroSens, Kind::Slider { v: sensitivity, min: 1, max: 100, step: 5, unit: "" }, "Sensibilità").icon(ic::SPEED));
+        v.push(Item::new(Id::GyroInvertX, Kind::Toggle(invert_x), "Inverti orizzontale").icon(ic::SYNC));
+        v.push(Item::new(Id::GyroInvertY, Kind::Toggle(invert_y), "Inverti verticale").icon(ic::SYNC));
+    }
+
+    /// Indice in `GYRO_MODES` per il controller scelto; `None` se è spento.
+    fn gyro_mode(&self) -> Option<usize> {
+        let mouse = gyro::Config::load(&self.settings);
+        if mouse.on && mouse.side == self.gyro_side {
+            return Some(0);
         }
+        self.gyro.map(|g| g.target).filter(|&t| t > 0)
+    }
+
+    fn saved_gyro_mode(&self) -> usize {
+        self.settings.get("gyro_mode").and_then(|v| v.parse().ok()).filter(|&m| m < 3).unwrap_or(2)
+    }
+
+    fn set_gyro_mode(&mut self, mode: Option<usize>) {
+        let was_mouse = self.gyro_mode() == Some(0);
+        if let Some(m) = mode {
+            self.settings.set("gyro_mode", m);
+        }
+        if mode == Some(0) {
+            self.settings.set("gyro_mouse_side", self.gyro_side);
+            self.settings.set("gyro_mouse", 1);
+        } else if was_mouse {
+            self.settings.set("gyro_mouse", 0);
+        }
+        let target = mode.unwrap_or(0);
+        self.set_gyro(|g| g.target = target, |l, side, g| l.set_gyro_target(side, g.target));
+    }
+
+    /// Vero se il valore è del mouse (e allora va in goshell.ini).
+    fn mouse_value(&mut self, key: &str, value: impl ToString) -> bool {
+        let mouse = self.gyro_mode() == Some(0);
+        if mouse {
+            self.settings.set(key, value);
+        }
+        mouse
+    }
+
+    fn chord(&mut self, keys: &[VIRTUAL_KEY]) {
+        self.effects.push(Effect::KeysAfterClose(keys.to_vec()));
     }
 
     fn read_gyro(&mut self) {
@@ -850,7 +951,11 @@ impl App {
             }
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
-            Id::GyroSens => self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity)),
+            Id::GyroSens => {
+                if !self.mouse_value("gyro_mouse_sens", v.max(1)) {
+                    self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity));
+                }
+            }
             Id::LightSpeed => self.set_light(|c| c.speed = v),
             Id::PadSleep => {
                 if self.controls.sleep != Some(v) {
@@ -884,6 +989,38 @@ impl App {
             Id::Screenshot => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_SNAPSHOT])),
             Id::Desktop => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VIRTUAL_KEY(b'D' as u16)])),
             Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
+            Id::Clip => self.chord(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)]),
+            Id::Record => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'R' as u16)]),
+            Id::QuickPanel => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
+            Id::Notifications => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
+            Id::Project => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'P' as u16)]),
+            Id::CloseApp => self.chord(&[VK_MENU, VK_F4]),
+            Id::WinSettings => {
+                sys::open("ms-settings:");
+                self.effects.push(Effect::Hide);
+            }
+            Id::Tile(n) => {
+                let mut q = self.tiles();
+                if let Some(e) = q.get_mut(n) {
+                    e.1 = !e.1;
+                }
+                self.settings.set("tiles", joined(&q, &TILES));
+            }
+            Id::GyroMouse => {
+                let on = !self.settings.flag("gyro_mouse", false);
+                if on {
+                    self.settings.set("gyro_mouse_side", self.gyro_side);
+                }
+                self.settings.set("gyro_mouse", on as u8);
+                self.say(if on { "Il giroscopio muove il mouse" } else { "Mouse da giroscopio spento" });
+            }
+            Id::GyroOn => {
+                let mode = match self.gyro_mode() {
+                    Some(_) => None,
+                    None => Some(self.saved_gyro_mode()),
+                };
+                self.set_gyro_mode(mode);
+            }
             Id::DisplaySettings => {
                 sys::open("ms-settings:display");
                 self.effects.push(Effect::Hide);
@@ -984,8 +1121,18 @@ impl App {
             Id::OptiProxy => {}
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
-            Id::GyroInvertX => self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y)),
-            Id::GyroInvertY => self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y)),
+            Id::GyroInvertX => {
+                let v = !gyro::Config::load(&self.settings).invert_x;
+                if !self.mouse_value("gyro_mouse_x", v as u8) {
+                    self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
+                }
+            }
+            Id::GyroInvertY => {
+                let v = !gyro::Config::load(&self.settings).invert_y;
+                if !self.mouse_value("gyro_mouse_y", v as u8) {
+                    self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
+                }
+            }
             Id::GyroSide => self.pick_segment(id, 1 - self.gyro_side),
             Id::GyroTarget | Id::GyroHold | Id::GyroSens => {}
             Id::LightPulse => self.set_light(|c| c.pulse = !c.pulse),
@@ -1104,6 +1251,17 @@ impl App {
                 self.pick_segment(id, i);
             }
             _ => {
+                if let Id::Tile(n) = id {
+                    let mut q = self.tiles();
+                    let to = n as i32 + dir;
+                    if to >= 0 && (to as usize) < q.len() {
+                        q.swap(n, to as usize);
+                        self.settings.set("tiles", joined(&q, &TILES));
+                        // prima ci sono le righe della Home
+                        self.focus = QUICK.len() + to as usize;
+                        self.follow_focus = true;
+                    }
+                }
                 if let Id::Quick(n) = id {
                     let mut q = self.quick();
                     let to = n as i32 + dir;
@@ -1136,10 +1294,15 @@ impl App {
             Id::OptiProxy => self.opti_proxy = i,
             Id::GyroSide => {
                 self.gyro_side = i;
+                self.settings.set("gyro_side", i);
                 self.read_gyro();
             }
-            Id::GyroTarget => self.set_gyro(|g| g.target = i, |l, side, g| l.set_gyro_target(side, g.target)),
-            Id::GyroHold => self.set_gyro(|g| g.hold = i, |l, side, g| l.set_gyro_hold(side, g.hold)),
+            Id::GyroTarget => self.set_gyro_mode(Some(i)),
+            Id::GyroHold => {
+                if !self.mouse_value("gyro_mouse_hold", i) {
+                    self.set_gyro(|g| g.hold = i, |l, side, g| l.set_gyro_hold(side, g.hold));
+                }
+            }
             Id::MapPage => self.map_page = i,
             Id::Background => {
                 self.settings.set("bg", i);
@@ -1218,7 +1381,7 @@ impl App {
             Nav::Up | Nav::Down => {
                 // nelle griglie si salta di una riga, restando nella colonna
                 if let Some((row, k)) = self.focused() {
-                    if matches!(self.items.get(row), Some(Item { kind: Kind::Grid(_), .. })) {
+                    if matches!(self.items.get(row), Some(Item { kind: Kind::Grid(_) | Kind::Tiles(_), .. })) {
                         let down = matches!(n, Nav::Down);
                         let next = if down {
                             self.layout.focus.iter().position(|&(r, _)| r > row)
@@ -1282,7 +1445,7 @@ impl App {
         match part {
             Part::Seg(i) => match id {
                 // frecce delle righe riordinabili
-                Id::Quick(_) => self.adjust(if i == 0 { -1 } else { 1 }),
+                Id::Quick(_) | Id::Tile(_) => self.adjust(if i == 0 { -1 } else { 1 }),
                 _ => self.pick_segment(id, i),
             },
             Part::Slider => {
