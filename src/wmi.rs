@@ -1,7 +1,8 @@
 //! Il minimo di WMI che serve: query e chiamata di metodi con parametri uint32.
 use windows::core::{Result, BSTR, HSTRING, PCWSTR, VARIANT};
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Variant::{InitVariantFromBuffer, VariantToInt32Array};
+use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
+use windows::Win32::System::Variant::InitVariantFromBuffer;
 use windows::Win32::System::Wmi::*;
 
 pub struct Wmi {
@@ -81,11 +82,26 @@ pub fn bytes(b: &[u8]) -> Result<VARIANT> {
 pub fn numbers(o: &IWbemClassObject, name: &str) -> Option<Vec<u32>> {
     array(&property(o, name)?)
 }
+/// Elementi di un SAFEARRAY di interi (uint8, int32 o uint32).
+/// `VariantToInt32Array` non converte gli array di byte, quindi si leggono a mano.
 fn array(v: &VARIANT) -> Option<Vec<u32>> {
-    let mut out = [0i32; 64];
-    let mut n = 0;
-    unsafe { VariantToInt32Array(v, &mut out, &mut n) }.ok()?;
-    Some(out[..(n as usize).min(out.len())].iter().map(|&x| x as u32).collect())
+    unsafe {
+        let raw = &v.as_raw().Anonymous.Anonymous;
+        // 0x2000 = VT_ARRAY; 2/3 = int16/int32, 17/18/19 = uint8/16/32
+        if raw.vt & 0x2000 == 0 || !matches!(raw.vt & 0x0FFF, 2 | 3 | 17 | 18 | 19) {
+            return None;
+        }
+        let sa: *const SAFEARRAY = raw.Anonymous.parray.cast();
+        let (low, high) = (SafeArrayGetLBound(sa, 1).ok()?, SafeArrayGetUBound(sa, 1).ok()?);
+        (low..=high)
+            .take(256)
+            .map(|i| {
+                // l'elemento occupa i byte bassi; il resto resta a zero
+                let mut x = 0u32;
+                SafeArrayGetElement(sa, &i, (&mut x as *mut u32).cast()).ok().map(|()| x)
+            })
+            .collect()
+    }
 }
 
 fn property(o: &IWbemClassObject, name: &str) -> Option<VARIANT> {
