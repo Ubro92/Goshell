@@ -44,7 +44,9 @@ pub enum Id {
     PadSleep,
     ChargeLimit,
     FullFan,
-    FanReset,
+    FanProfile,
+    FanEdit,
+    FanPoint(usize),
     Library,
     Covers,
     LightVivid,
@@ -95,6 +97,8 @@ pub enum Kind {
     Button(String),
     Info,
     Stats(Vec<(String, &'static str)>),
+    /// Grafico della curva della ventola: percentuali a 10, 20 ... 100 °C.
+    Curve(Vec<u32>),
     Tiles(Vec<(Id, Icon, &'static str)>),
     Battery { console: Option<(u32, bool)>, left: Option<u8>, right: Option<u8> },
     /// Disegno della Legion Go (fronte o retro); i tasti premuti si accendono.
@@ -136,6 +140,7 @@ impl Item {
             Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } | Kind::Mine { .. } => 76.0,
             Kind::PadArt { .. } => 214.0,
             Kind::Stats(_) => 58.0,
+            Kind::Curve(_) => 132.0,
             Kind::Tiles(_) => 68.0,
             Kind::Grid(_) => 40.0,
             Kind::Battery { .. } => 138.0,
@@ -145,7 +150,7 @@ impl Item {
     }
     fn focusable(&self) -> usize {
         match &self.kind {
-            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
+            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Curve(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
             Kind::Grid(g) => g.len(),
             _ => 1,
@@ -277,6 +282,28 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::
         }
         match &it.kind {
             Kind::Header => cv.text(&it.label, Rect::new(x + 2.0, r.y + 8.0, w, 22.0), 13.0, true, Align::Left, t.tx),
+            Kind::Curve(c) => {
+                cv.fill(r, 6.0, t.card);
+                let area = Rect::new(x + 34.0, r.y + 10.0, w - 46.0, h - 32.0);
+                for pct in [0u32, 50, 100] {
+                    let gy = area.y + area.h * (1.0 - pct as f32 / 100.0);
+                    cv.line(area.x, gy, area.x + area.w, gy, t.stroke, 1.0);
+                    cv.text(&format!("{pct}%"), Rect::new(x + 2.0, gy - 8.0, 30.0, 16.0), 10.0, false, Align::Right, t.mut_);
+                }
+                let point = |i: usize, v: u32| (area.x + area.w * i as f32 / 9.0, area.y + area.h * (1.0 - v.min(100) as f32 / 100.0));
+                for (i, pair) in c.windows(2).enumerate() {
+                    let ((x0, y0), (x1, y1)) = (point(i, pair[0]), point(i + 1, pair[1]));
+                    cv.line(x0, y0, x1, y1, t.ac, 2.0);
+                }
+                for (i, &v) in c.iter().enumerate() {
+                    let (px, py) = point(i, v);
+                    cv.fill(Rect::new(px - 3.0, py - 3.0, 6.0, 6.0), 3.0, t.ac);
+                }
+                for (i, deg) in [(0, "10°"), (4, "50°"), (9, "100°")] {
+                    let (px, _) = point(i, 0);
+                    cv.text(deg, Rect::new(px - 18.0, area.y + area.h + 4.0, 36.0, 16.0), 10.0, false, Align::Center, t.mut_);
+                }
+            }
             Kind::Stats(s) => {
                 let cw = (w - 4.0 * (s.len() as f32 - 1.0)) / s.len() as f32;
                 for (i, (value, name)) in s.iter().enumerate() {

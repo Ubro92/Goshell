@@ -41,6 +41,7 @@ pub enum Sub {
     /// Conferma del nuovo modo video: (larghezza, altezza, hz) precedenti e nuovi.
     Keep { old: (u32, u32, u32), new: (u32, u32, u32), until: Instant },
     Customize,
+    Fan,
     Map,
     /// Tasto del controller, tasto di tastiera o funzione per la voce `Short`.
     PickPad(usize),
@@ -116,6 +117,7 @@ pub struct App {
     pub follow_focus: bool,
     /// Presente solo a tendina aperta, da amministratore, su modello supportato.
     pub lenovo: Option<Lenovo>,
+    fan: Option<[u32; 10]>,
     /// Aperto alla prima visita della scheda Luci, chiuso con la tendina.
     pub lights: Option<Lights>,
     pub light: lights::Config,
@@ -156,6 +158,7 @@ impl App {
             message: None,
             follow_focus: false,
             lenovo: None,
+            fan: None,
             lights: None,
             light: Default::default(),
             controls: Default::default(),
@@ -191,6 +194,7 @@ impl App {
             Sub::Keep { .. } => "Schermo",
             Sub::Customize => "Personalizza Home",
             Sub::Map => "Mappatura tasti",
+            Sub::Fan => "Curva ventola",
             Sub::OptiGame => "Scegli il gioco",
             Sub::Short(i) | Sub::PickPad(i) | Sub::PickKeys(i) | Sub::PickFuncs(i) => keys::SHORTCUTS[i].1,
         }
@@ -328,6 +332,15 @@ impl App {
                 }
             }
             Sub::Map => self.mapping(&mut v),
+            Sub::Fan => {
+                if let Some(c) = self.fan {
+                    v.push(Item::new(Id::None, Kind::Curve(c.to_vec()), ""));
+                    for (i, p) in c.into_iter().enumerate() {
+                        let name = format!("A {} °C", (i + 1) * 10);
+                        v.push(Item::new(Id::FanPoint(i), Kind::Slider { v: p, min: 20, max: 100, step: 5, unit: "%" }, name));
+                    }
+                }
+            }
             Sub::Short(s) => self.pick_kind(&mut v, s),
             Sub::PickPad(s) => {
                 let b = s - keys::BACKS.start;
@@ -699,7 +712,18 @@ impl App {
         if let Some(on) = l.full_fan() {
             v.push(Item::new(Id::FullFan, Kind::Toggle(on), "Ventola al massimo").desc("Usa la modalità Personal.").icon(ic::SYNC));
         }
-        v.push(Item::new(Id::FanReset, Kind::Button("Ripristina".into()), "Curva della ventola").desc("Se la ventola resta ferma").icon(ic::SYNC));
+        if let Some(c) = self.fan {
+            let sel = lenovo::PROFILES
+                .iter()
+                .position(|p| p.1 == c)
+                .or_else(|| (self.settings.get("fan_mine").and_then(lenovo::parse_curve) == Some(c)).then_some(3));
+            v.push(Item::header("Curva ventola"));
+            v.push(Item::new(Id::FanProfile, Kind::Seg { options: lenovo::PROFILE_NAMES.to_vec(), sel }, "Profilo").icon(ic::SYNC));
+            v.push(Item::new(Id::None, Kind::Curve(c.to_vec()), ""));
+            v.push(Item::new(Id::FanEdit, Kind::Button("Modifica".into()), "Punti della curva").desc("Usa la modalità Personal.").icon(ic::SETTINGS));
+        } else {
+            v.push(Item::info("Curva ventola non leggibile", "Salva la diagnostica dalla scheda Sistema"));
+        }
         if let Some(on) = l.charge_limit() {
             v.push(Item::new(Id::ChargeLimit, Kind::Toggle(on), "Ferma la ricarica all'80%").desc("Allunga la vita della batteria").icon(ic::POWER));
         }
@@ -709,7 +733,7 @@ impl App {
     pub fn refresh(&mut self) {
         self.items = self.build();
         let count: usize = self.items.iter().map(|i| match &i.kind {
-            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
+            Kind::Header | Kind::Info | Kind::Stats(_) | Kind::Curve(_) | Kind::Battery { .. } | Kind::PadArt { .. } => 0,
             Kind::Tiles(t) => t.len(),
             Kind::Grid(g) => g.len(),
             _ => 1,
@@ -791,6 +815,21 @@ impl App {
         self.say("Game Bar: effetto dal prossimo accesso a Windows");
     }
 
+    fn write_fan(&mut self, c: &[u32; 10]) -> bool {
+        let ok = self.lenovo.as_ref().is_some_and(|l| l.set_fan_curve(c));
+        if ok {
+            self.fan = Some(*c);
+        } else {
+            self.say("Il firmware non ha accettato la curva");
+        }
+        ok
+    }
+
+    /// Curva in uso: si legge all'apertura, non a ogni aggiornamento del menu.
+    pub fn read_fan(&mut self) {
+        self.fan = self.lenovo.as_ref().and_then(|l| l.fan_table()).and_then(|t| t.0.try_into().ok());
+    }
+
     fn set_slider(&mut self, id: Id, v: u32) {
         match id {
             Id::Limit(i) => {
@@ -801,6 +840,14 @@ impl App {
                 }
             }
             Id::Brightness => sys::set_brightness(v),
+            Id::FanPoint(i) => {
+                let Some(cur) = self.fan else { return };
+                let next = lenovo::shape(cur, i, (v + 2) / 5 * 5);
+                if next != cur && self.write_fan(&next) {
+                    self.settings.set("fan_mine", next.map(|p| p.to_string()).join(","));
+                    self.settings.set("fan", "mine");
+                }
+            }
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
             Id::GyroSens => self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity)),
@@ -874,10 +921,7 @@ impl App {
                     self.say("Il firmware non ha accettato la ventola");
                 }
             }
-            Id::FanReset => {
-                let ok = self.lenovo.as_ref().is_some_and(|l| l.restore_fan_curve());
-                self.say(if ok { "Curva ventola ripristinata" } else { "Il firmware non ha accettato la curva" });
-            }
+            Id::FanEdit => self.set_sub(Sub::Fan),
             Id::Library => self.effects.push(Effect::Library),
             Id::Covers => {
                 let v = !self.settings.flag("covers", true);
@@ -901,7 +945,7 @@ impl App {
                 }
                 self.save_quick(&q);
             }
-            Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::Brightness | Id::Volume | Id::None => {}
+            Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::FanProfile | Id::FanPoint(_) | Id::Brightness | Id::Volume | Id::None => {}
             Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
             Id::OptiGame => {
                 self.set_sub(Sub::OptiGame);
@@ -1078,6 +1122,17 @@ impl App {
         match id {
             Id::LightFx => self.set_light(|c| c.effect = i),
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::FanProfile => {
+                let key = lenovo::PROFILES.get(i).map_or("mine", |p| p.0);
+                // «Mia» senza punti salvati parte dalla curva in uso
+                if key == "mine" && self.settings.get("fan_mine").and_then(lenovo::parse_curve).is_none() {
+                    self.set_sub(Sub::Fan);
+                } else if let Some(c) = lenovo::chosen_curve(key, self.settings.get("fan_mine")) {
+                    if self.write_fan(&c) {
+                        self.settings.set("fan", key);
+                    }
+                }
+            }
             Id::OptiProxy => self.opti_proxy = i,
             Id::GyroSide => {
                 self.gyro_side = i;

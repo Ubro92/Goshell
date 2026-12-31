@@ -13,6 +13,45 @@ const FAN: &str = "LENOVO_FAN_METHOD";
 /// Curva prudente (percentuale a 10, 20 ... 100 °C): è il minimo usato da hhd sulla Legion Go.
 pub const SAFE_CURVE: [u32; 10] = [44, 48, 55, 60, 71, 79, 87, 87, 100, 100];
 
+/// Profili pronti della curva: (chiave in goshell.ini, curva). «Standard» è `SAFE_CURVE`.
+pub const PROFILES: [(&str, [u32; 10]); 3] = [
+    ("silent", [44, 48, 48, 51, 51, 55, 60, 71, 87, 87]),
+    ("standard", SAFE_CURVE),
+    ("cool", [60, 60, 65, 70, 80, 90, 100, 100, 100, 100]),
+];
+pub const PROFILE_NAMES: [&str; 4] = ["Silenziosa", "Standard", "Fresca", "Mia"];
+/// Sotto questi valori non si scende: 60% a 80 °C, 80% a 90 °C, 85% a 100 °C.
+const FLOOR: [u32; 10] = [20, 20, 20, 20, 20, 20, 20, 60, 80, 85];
+
+/// Sposta un punto della curva: resta sopra il minimo e la curva non scende mai col caldo.
+pub fn shape(mut curve: [u32; 10], i: usize, v: u32) -> [u32; 10] {
+    let v = v.clamp(FLOOR[i], 100);
+    for (j, p) in curve.iter_mut().enumerate() {
+        *p = match j.cmp(&i) {
+            std::cmp::Ordering::Less => (*p).min(v),
+            std::cmp::Ordering::Equal => v,
+            std::cmp::Ordering::Greater => (*p).max(v),
+        }
+        .clamp(FLOOR[j], 100);
+    }
+    curve
+}
+
+/// Curva salvata come "44,48,...": solo se completa e rispetta i minimi.
+pub fn parse_curve(s: &str) -> Option<[u32; 10]> {
+    let v: Vec<u32> = s.split(',').map(|x| x.trim().parse().ok()).collect::<Option<_>>()?;
+    let c: [u32; 10] = v.try_into().ok()?;
+    c.iter().enumerate().all(|(i, &p)| p >= FLOOR[i] && p <= 100 && (i == 0 || p >= c[i - 1])).then_some(c)
+}
+
+/// La curva scelta in Goshell, se ce n'è una.
+pub fn chosen_curve(profile: &str, mine: Option<&str>) -> Option<[u32; 10]> {
+    if profile == "mine" {
+        return parse_curve(mine?);
+    }
+    PROFILES.iter().find(|p| p.0 == profile).map(|p| p.1)
+}
+
 /// Modello su cui le scritture sono abilitate.
 pub const MODEL: &str = "83E1";
 
@@ -124,15 +163,22 @@ impl Lenovo {
         Some((wmi::numbers(&o, "FanTable")?, wmi::numbers(&o, "SensorTable")?))
     }
 
-    /// Scrive `SAFE_CURVE`, torna al controllo automatico e rilegge per conferma.
-    pub fn restore_fan_curve(&self) -> bool {
+    /// Scrive la curva (serve la modalità Personal.) e rilegge per conferma.
+    pub fn set_fan_curve(&self, curve: &[u32; 10]) -> bool {
         let Some(path) = self.wmi.instance(FAN) else { return false };
-        let Ok(table) = wmi::bytes(&curve_bytes(&SAFE_CURVE)) else { return false };
-        self.set_feature(FULL_FAN, 0);
-        if !self.enter_custom() || self.wmi.exec(FAN, &path, "Fan_Set_Table", &[("FanTable", table)]).is_err() {
+        let Ok(table) = wmi::bytes(&curve_bytes(curve)) else { return false };
+        // «al massimo» avrebbe la precedenza sulla curva
+        let full = self.full_fan() == Some(true);
+        if full && !self.set_feature(FULL_FAN, 0) {
             return false;
         }
-        self.fan_table().is_some_and(|(speeds, _)| speeds == SAFE_CURVE)
+        if (full || self.mode() != Some(CUSTOM)) && !self.enter_custom() {
+            return false;
+        }
+        if self.wmi.exec(FAN, &path, "Fan_Set_Table", &[("FanTable", table)]).is_err() {
+            return false;
+        }
+        self.fan_table().is_some_and(|(speeds, _)| speeds == curve)
     }
     fn set_feature(&self, id: u32, v: u32) -> bool {
         let Some(path) = self.other.as_ref() else { return false };
@@ -228,5 +274,21 @@ mod tests {
         let b = curve_bytes(&SAFE_CURVE);
         assert_eq!(&b[..10], &[1, 0, 0, 0, 0, 0, 44, 0, 48, 0]);
         assert_eq!(&b[24..28], &[100, 0, 0, 0]);
+    }
+
+    #[test]
+    fn fan_curves_stay_safe() {
+        for (_, c) in PROFILES {
+            let text = c.map(|v| v.to_string()).join(",");
+            assert_eq!(parse_curve(&text), Some(c));
+        }
+        // abbassando l'ultimo punto, quelli prima non possono restare più alti
+        let low = shape(SAFE_CURVE, 9, 0);
+        assert_eq!((low[7], low[8], low[9]), (85, 85, 85));
+        assert_eq!(shape(SAFE_CURVE, 7, 0)[7], 60);
+        assert_eq!(shape(SAFE_CURVE, 8, 0)[8], 80);
+        let high = shape(SAFE_CURVE, 0, 90);
+        assert!(high.windows(2).all(|w| w[0] <= w[1]) && high[0] == 90);
+        assert_eq!(parse_curve("0,0,0,0,0,0,0,0,0,0"), None);
     }
 }

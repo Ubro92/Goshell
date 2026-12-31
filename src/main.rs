@@ -532,6 +532,20 @@ fn tray_menu(hwnd: HWND) {
     }
 }
 
+/// Dopo un riavvio il firmware può tornare alla sua curva: si riscrive quella scelta,
+/// solo se la modalità è già Personal. (non si cambia profilo di nascosto).
+fn apply_fan() {
+    with_app(|a| {
+        let profile = a.settings.get("fan").unwrap_or("");
+        let Some(curve) = lenovo::chosen_curve(profile, a.settings.get("fan_mine")) else { return };
+        if let Some(l) = lenovo::Lenovo::open() {
+            if l.mode() == Some(lenovo::CUSTOM) && l.full_fan() != Some(true) {
+                l.set_fan_curve(&curve);
+            }
+        }
+    });
+}
+
 /// Riapplica le luci scelte in Goshell; non tocca nulla se non sono mai state impostate.
 fn apply_lights() {
     let mut ok = true;
@@ -706,6 +720,7 @@ fn show() {
             a.message = None;
             a.cpu.sample();
             a.lenovo = lenovo::Lenovo::open();
+            a.read_fan();
             a.set_tab(0);
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -1078,6 +1093,7 @@ fn main() {
             let _ = ChangeWindowMessageFilterEx(main, m, MSGFLT_ALLOW, None);
         }
         add_tray(main);
+        apply_fan();
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
         SetTimer(main, TIMER_PAD, 100, None);

@@ -70,6 +70,10 @@ cargo build --release
 I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, da
 [Handheld Daemon](https://github.com/hhd-dev/hhd) e da [LegionGoRemapper](https://github.com/aarron-lee/LegionGoRemapper).
 
+## Novità 0.10
+
+- Curva ventola (scheda Prestazioni): profili Silenziosa, Standard, Fresca e Mia, grafico e modifica punto per punto, con minimi di sicurezza alle alte temperature.
+
 ## Novità 0.9.1
 
 - Ventola: «Al massimo» ora rientra nella modalità Personal. perché il controllore lo applichi; nuovo «Curva della ventola → Ripristina»; la diagnostica riporta la curva in uso.
