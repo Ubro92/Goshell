@@ -16,6 +16,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{ITaskbarList2, ShellExecuteW, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNA,
     GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, SetWindowPos, HWND_TOPMOST,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_SHOWNORMAL,
 };
@@ -399,6 +400,26 @@ pub fn reg_subkeys(root: HKEY, key: &str) -> Vec<String> {
         let _ = RegCloseKey(h);
     }
     out
+}
+
+// ---------- barra di Windows ----------
+/// La barra si ridisegna spesso sopra le finestre in primo piano: finché il menu
+/// o la libreria sono aperti la si nasconde, poi la si rimette.
+pub fn taskbar(hidden: bool) {
+    unsafe {
+        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+            let mut h = HWND::default();
+            while let Ok(next) = FindWindowExW(HWND::default(), h, class, PCWSTR::null()) {
+                if next.is_invalid() {
+                    break;
+                }
+                h = next;
+                if IsWindowVisible(h).as_bool() == hidden {
+                    let _ = ShowWindowAsync(h, if hidden { SW_HIDE } else { SW_SHOWNA });
+                }
+            }
+        }
+    }
 }
 
 // ---------- primo piano ----------

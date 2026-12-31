@@ -216,22 +216,26 @@ fn request(dev: &Dev, command: u8, index: u8, data: &[u8]) -> Option<Vec<u8>> {
     request_to(dev, ALL, command, index, data)
 }
 
+/// Con i pad che inviano il movimento le risposte arrivano in mezzo a oltre cento
+/// pacchetti al secondo e a volte si perdono: si riprova.
 fn request_to(dev: &Dev, target: u8, command: u8, index: u8, data: &[u8]) -> Option<Vec<u8>> {
     let mut packet = vec![0x05, 0x00, command, index, target];
     packet.extend_from_slice(data);
     packet.resize(hid::REPORT, 0);
-    dev.flush();
-    if !dev.write(&packet, 0) {
-        return None;
-    }
-    let end = Instant::now() + Duration::from_millis(120);
-    loop {
-        let left = end.checked_duration_since(Instant::now())?.as_millis() as u32;
-        let r = dev.read(left.max(1))?;
-        if r.len() > 5 && r[0] == 0x04 && r[1] == 0x00 && r[2] == command && r[3] == index && r[4] == target {
-            return Some(r[5..].to_vec());
+    (0..3).find_map(|_| {
+        dev.flush();
+        if !dev.write(&packet, 0) {
+            return None;
         }
-    }
+        let end = Instant::now() + Duration::from_millis(150);
+        loop {
+            let left = end.checked_duration_since(Instant::now())?.as_millis() as u32;
+            let r = dev.read(left.max(1))?;
+            if r.len() > 5 && r[0] == 0x04 && r[1] == 0x00 && r[2] == command && r[3] == index && r[4] == target {
+                return Some(r[5..].to_vec());
+            }
+        }
+    })
 }
 
 impl Lights {

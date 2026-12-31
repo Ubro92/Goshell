@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -122,10 +122,18 @@ fn drawer_hwnd() -> Option<HWND> {
 }
 
 /// Ribadisce che menu e libreria stanno davanti alla barra di Windows.
+/// Barra di Windows nascosta solo mentre c'è il menu o la libreria.
+fn sync_taskbar() {
+    if role::is_ui() {
+        sys::taskbar(drawer_hwnd().is_some() || shelf::window().is_some());
+    }
+}
+
 fn keep_front() {
     if shelf::modal() {
         return;
     }
+    sync_taskbar();
     let ours: Vec<HWND> = [drawer_hwnd(), shelf::window()].into_iter().flatten().collect();
     for &h in &ours {
         sys::raise(h);
@@ -167,10 +175,23 @@ fn ui_command(cmd: usize) {
                 unsafe {
                     let _ = AllowSetForegroundWindow(p.id());
                 }
+                watch_ui(p.id());
                 *c = Some((p, Instant::now()));
             }
             Err(_) => balloon("Impossibile aprire l'interfaccia"),
         }
+    });
+}
+
+/// Residente: se l'interfaccia termina in qualunque modo, la barra torna.
+fn watch_ui(pid: u32) {
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else { return };
+    let h = h.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let h = HANDLE(h as *mut c_void);
+        WaitForSingleObject(h, INFINITE);
+        let _ = CloseHandle(h);
+        sys::taskbar(false);
     });
 }
 
@@ -277,6 +298,7 @@ fn run(e: Effect) {
 }
 
 pub(crate) fn library_closed() {
+    sync_taskbar();
     unsafe {
         if drawer_hwnd().is_some() {
             let _ = ShowWindow(SHADE.get(), SW_SHOWNOACTIVATE);
@@ -291,6 +313,7 @@ fn open_library() {
         let _ = ShowWindow(SHADE.get(), SW_HIDE);
     }
     shelf::open(download, drawer_hwnd());
+    sync_taskbar();
 }
 
 fn choose_game_folder(id: &str) {
@@ -740,6 +763,7 @@ fn show() {
         SetTimer(MAIN.get(), TIMER_TICK, 1000, None);
         SetTimer(MAIN.get(), TIMER_PAD, 33, None);
         shelf::relayout(Some(hwnd));
+        sync_taskbar();
     }
 }
 
@@ -770,6 +794,7 @@ fn hide() {
         let _ = KillTimer(MAIN.get(), TIMER_TICK);
         SetTimer(MAIN.get(), TIMER_PAD, if shelf::window().is_some() { 33 } else { 100 }, None);
         shelf::relayout(None);
+        sync_taskbar();
     }
 }
 
@@ -1004,7 +1029,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
             }
-            TIMER_TICK => with_app(|a| a.tick()),
+            TIMER_TICK => {
+                sync_taskbar();
+                with_app(|a| a.tick())
+            }
             TIMER_ANIM => animation_frame(),
             TIMER_IDLE => idle_check(),
             TIMER_FRONT => {
@@ -1109,6 +1137,11 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |a: &str| args.iter().any(|x| x == a);
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        sys::taskbar(false);
+        previous(info);
+    }));
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
@@ -1149,6 +1182,8 @@ fn main() {
         }
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         update::cleanup();
+        // se l'interfaccia era stata chiusa a forza, la barra torna qui
+        sys::taskbar(false);
         sys::refresh_autostart(&mut settings);
 
         let instance = GetModuleHandleW(None).unwrap_or_default();
@@ -1228,6 +1263,7 @@ fn run_ui(what: &str) {
         }
         message_loop();
         with_app(|a| a.cancel_keep());
+        sys::taskbar(false);
     }
 }
 

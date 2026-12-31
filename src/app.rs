@@ -147,6 +147,37 @@ fn tail(p: &std::path::Path) -> String {
     parts[parts.len().saturating_sub(2)..].join("\\")
 }
 
+/// Risoluzioni proposte come tasti: (larghezza, altezza, etichetta, scelta all'inizio).
+const SIZES: [(u32, u32, &str, bool); 7] = [
+    (2560, 1600, "2560×1600", true),
+    (2240, 1400, "2240×1400", false),
+    (1920, 1200, "1920×1200", true),
+    (1680, 1050, "1680×1050", false),
+    (1600, 1000, "1600×1000", true),
+    (1440, 900, "1440×900", false),
+    (1280, 800, "1280×800", true),
+];
+/// Oltre, le etichette non ci stanno.
+const MAX_SIZES: usize = 4;
+
+/// Scelte salvate come "2560x1600,1280x800"; senza nulla, quelle iniziali.
+fn chosen_sizes(saved: Option<&str>) -> Vec<usize> {
+    let key = |i: usize| format!("{}x{}", SIZES[i].0, SIZES[i].1);
+    match saved {
+        Some(s) => (0..SIZES.len()).filter(|&i| s.split(',').any(|p| p == key(i))).take(MAX_SIZES).collect(),
+        None => (0..SIZES.len()).filter(|&i| SIZES[i].3).collect(),
+    }
+}
+
+/// Vero se lo schermo offre la misura, comunque sia orientato.
+fn offered(modes: &[(u32, u32)], w: u32, h: u32) -> bool {
+    modes.iter().any(|&(a, b)| (a.max(b), a.min(b)) == (w, h))
+}
+
+fn screen_sizes() -> Vec<(u32, u32)> {
+    sys::modes().iter().map(|m| (m.dmPelsWidth, m.dmPelsHeight)).collect()
+}
+
 fn size_label(w: u32, h: u32) -> String {
     format!("{} × {}", w.max(h), w.min(h))
 }
@@ -305,6 +336,25 @@ impl App {
         })
     }
 
+    fn shown_sizes(&self) -> Vec<usize> {
+        let modes = screen_sizes();
+        chosen_sizes(self.settings.get("res_list")).into_iter().filter(|&i| offered(&modes, SIZES[i].0, SIZES[i].1)).collect()
+    }
+
+    fn toggle_size(&mut self, i: usize) {
+        let mut chosen = chosen_sizes(self.settings.get("res_list"));
+        if chosen.contains(&i) {
+            chosen.retain(|&c| c != i);
+        } else if chosen.len() < MAX_SIZES {
+            chosen.push(i);
+        } else {
+            self.say(format!("Al massimo {MAX_SIZES}: spegnine una"));
+            return;
+        }
+        let list: Vec<String> = chosen.iter().map(|&c| format!("{}x{}", SIZES[c].0, SIZES[c].1)).collect();
+        self.settings.set("res_list", list.join(","));
+    }
+
     fn quick_item(&self, key: &str, out: &mut Vec<Item>) {
         use crate::icons as ic;
         match key {
@@ -353,13 +403,22 @@ impl App {
                     ));
                 }
             }
-            "res" | "hz" => {
+            "res" => {
                 if let Some(m) = sys::current_mode() {
-                    out.push(if key == "res" {
-                        Item::new(Id::Res, Kind::Button(format!("{} ›", size_label(m.dmPelsWidth, m.dmPelsHeight))), "Risoluzione").icon(ic::DESKTOP)
+                    let cur = (m.dmPelsWidth.max(m.dmPelsHeight), m.dmPelsWidth.min(m.dmPelsHeight));
+                    let shown = self.shown_sizes();
+                    if !shown.is_empty() {
+                        let options = shown.iter().map(|&i| SIZES[i].2).collect();
+                        let sel = shown.iter().position(|&i| (SIZES[i].0, SIZES[i].1) == cur);
+                        out.push(Item::new(Id::ResQuick, Kind::Seg { options, sel }, "Risoluzione").icon(ic::DESKTOP));
                     } else {
-                        Item::new(Id::Hz, Kind::Button(format!("{} Hz ›", m.dmDisplayFrequency)), "Frequenza").icon(ic::SYNC)
-                    });
+                        out.push(Item::new(Id::Res, Kind::Button(format!("{} ›", size_label(cur.0, cur.1))), "Risoluzione").icon(ic::DESKTOP));
+                    }
+                }
+            }
+            "hz" => {
+                if let Some(m) = sys::current_mode() {
+                    out.push(Item::new(Id::Hz, Kind::Button(format!("{} Hz ›", m.dmDisplayFrequency)), "Frequenza").icon(ic::SYNC));
                 }
             }
             "batt" => {
@@ -382,6 +441,15 @@ impl App {
                 v.push(Item::header("Tasti rapidi"));
                 for (n, (i, on)) in self.tiles().into_iter().enumerate() {
                     v.push(Item::new(Id::Tile(n), Kind::Order(on), TILES[i].1));
+                }
+                v.push(Item::header("Risoluzioni in Home"));
+                v.push(Item::info(format!("Fino a {MAX_SIZES} tasti"), "Compaiono con la voce «Risoluzione» accesa"));
+                let modes = screen_sizes();
+                let chosen = chosen_sizes(self.settings.get("res_list"));
+                for (i, &(w, h, label, _)) in SIZES.iter().enumerate() {
+                    if offered(&modes, w, h) {
+                        v.push(Item::new(Id::SizeOn(i), Kind::Toggle(chosen.contains(&i)), label));
+                    }
                 }
             }
             Sub::Res | Sub::Hz => {
@@ -535,6 +603,7 @@ impl App {
         }
         if !tablet && self.gyro.is_none() {
             v.push(Item::info("Il giroscopio non risponde", "Controller acceso e in modalità Gamepad (non FPS)"));
+            v.push(Item::new(Id::GyroRetry, Kind::Button("›".into()), "Riprova").icon(ic::SYNC));
             return;
         }
         let mode = self.gyro_mode();
@@ -803,7 +872,11 @@ impl App {
     }
 
     fn open_lights(&mut self) {
-        if self.lights.is_some() {
+        // una risposta persa all'apertura non deve restare valida fino alla chiusura
+        if self.lights.as_ref().is_some_and(|l| l.confirmed) {
+            if self.gyro.is_none() {
+                self.read_gyro();
+            }
             return;
         }
         self.lights = Lights::open();
@@ -1029,6 +1102,11 @@ impl App {
             Id::Mute => sys::set_muted(false, !sys::muted(false).unwrap_or(false)),
             Id::Mic => sys::set_muted(true, !sys::muted(true).unwrap_or(false)),
             Id::Res => self.set_sub(Sub::Res),
+            Id::SizeOn(i) => self.toggle_size(i),
+            Id::GyroRetry => {
+                self.lights = None;
+                self.open_lights();
+            }
             Id::Hz => self.set_sub(Sub::Hz),
             Id::PickRes(w, h) => self.pick_mode(Some((w, h)), None),
             Id::PickHz(hz) => self.pick_mode(None, Some(hz)),
@@ -1157,7 +1235,7 @@ impl App {
                 }
                 self.save_quick(&q);
             }
-            Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::FanProfile | Id::FanPoint(_) | Id::Brightness | Id::Volume | Id::None => {}
+            Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::FanProfile | Id::FanPoint(_) | Id::Brightness | Id::Volume | Id::ResQuick | Id::None => {}
             Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
             Id::OptiGame => {
                 self.set_sub(Sub::OptiGame);
@@ -1385,6 +1463,14 @@ impl App {
     fn pick_segment(&mut self, id: Id, i: usize) {
         match id {
             Id::LightFx => self.set_light(|c| c.effect = i),
+            Id::ResQuick => {
+                if let (Some(&n), Some(m)) = (self.shown_sizes().get(i), sys::current_mode()) {
+                    let (w, h, ..) = SIZES[n];
+                    // le misure si chiedono nell'orientamento attuale dello schermo
+                    let size = if m.dmPelsHeight > m.dmPelsWidth { (h, w) } else { (w, h) };
+                    self.pick_mode(Some(size), None);
+                }
+            }
             Id::LightColor => self.set_light(|c| c.color = i),
             Id::FanProfile => {
                 let key = lenovo::PROFILES.get(i).map_or("mine", |p| p.0);

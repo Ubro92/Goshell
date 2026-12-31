@@ -75,6 +75,12 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 - Cursori: tocco diretto e trascinamento fluido; le frecce muovono di 1 (più svelte tenendo premuto).
 - Home: Wi-Fi e Bluetooth separati; sezione Registrazione (avvia/ferma, ultimi 30 s, cattura, cartella video) tramite Game Bar.
 
+## Novità 0.16
+
+- Giroscopio dei pad: se una risposta del controller si perde, Goshell riprova; se non arriva comunque c'è il tasto «Riprova».
+- La barra di Windows viene nascosta finché il menu o la libreria sono aperti, e torna alla chiusura.
+- Home: risoluzioni come tasti rapidi (fino a 4), scelte da «Personalizza Home». La voce «Risoluzione» va accesa nello stesso pannello.
+
 ## Novità 0.15
 
 - Il mouse da giroscopio dei controller è mosso da Goshell leggendo i sensori (quello del firmware non muove il puntatore). Levetta sinistra e destra restano al firmware.
