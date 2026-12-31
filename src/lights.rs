@@ -49,6 +49,7 @@ const GET_GYRO: u8 = 0x0D;
 const SET_GYRO: u8 = 0x0E;
 const GYRO_OUTPUT: u8 = 0x02;
 const GYRO_MAP: u8 = 0x03;
+const GYRO_MOUSE_MAP: u8 = 0x04;
 const GYRO_TRIGGER: u8 = 0x05;
 /// Quando il giroscopio agisce: (nome, codice del tasto; 0 = sempre).
 pub const GYRO_HOLD: [(&str, u8); 5] = [("Sempre", 0x00), ("LT", 0x17), ("RT", 0x19), ("LB", 0x16), ("RB", 0x18)];
@@ -56,7 +57,8 @@ pub const GYRO_HOLD: [(&str, u8); 5] = [("Sempre", 0x00), ("LT", 0x17), ("RT", 0
 /// Stato del giroscopio di un controller, letto dal firmware.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Gyro {
-    /// Indice in `GYRO_TARGETS`.
+    /// 0 spento, 1 mouse, 2 levetta sinistra, 3 levetta destra: l'ordine di
+    /// `SetGyroStatus` nella libreria di Legion Space (il firmware vuole +1).
     pub target: usize,
     pub sensitivity: u32,
     pub invert_x: bool,
@@ -74,6 +76,13 @@ fn gyro_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 12] {
         (m[9], m[10]) = (x as u8 + 1, y as u8 + 1);
     }
     m
+}
+
+/// Mappa del mouse: [asse X, asse Y, sensibilità X, sensibilità Y, verso X, verso Y].
+fn gyro_mouse_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 6] {
+    let s = sensitivity.min(100) as u8;
+    let (x, y) = invert.map_or((0, 0), |(x, y)| (x as u8 + 1, y as u8 + 1));
+    [0, 0, s, s, x, y]
 }
 
 pub const PALETTE: [(u8, u8, u8); 10] =
@@ -324,19 +333,22 @@ impl Lights {
         }
         let get = |sub: u8| request_to(&self.dev, SIDES[side], GET_GYRO, sub, &[]);
         let target = *get(GYRO_OUTPUT)?.first()?;
-        if !(1..=3).contains(&target) {
+        if !(1..=4).contains(&target) {
             return None;
         }
-        let map = get(GYRO_MAP).unwrap_or_default();
+        // il mouse ha una mappa sua: [.., sensibilità, .., verso X, verso Y]
+        let mouse = target == 2;
+        let map = get(if mouse { GYRO_MOUSE_MAP } else { GYRO_MAP }).unwrap_or_default();
+        let (sens, x, y) = if mouse { (2, 4, 5) } else { (3, 9, 10) };
         let at = |i: usize| map.get(i).copied().unwrap_or(0);
         // [numero di tasti + 1, codice]
         let trigger = get(GYRO_TRIGGER).unwrap_or_default();
         let code = if trigger.first() == Some(&2) { trigger.get(1).copied().unwrap_or(0) } else { 0 };
         Some(Gyro {
             target: target as usize - 1,
-            sensitivity: Some(at(3) as u32).filter(|s| (1..=100).contains(s)).unwrap_or(50),
-            invert_x: at(9) == 2,
-            invert_y: at(10) == 2,
+            sensitivity: Some(at(sens) as u32).filter(|s| (1..=100).contains(s)).unwrap_or(50),
+            invert_x: at(x) == 2,
+            invert_y: at(y) == 2,
             hold: GYRO_HOLD.iter().position(|h| h.1 == code).unwrap_or(0),
         })
     }
@@ -345,7 +357,7 @@ impl Lights {
         self.confirmed && request_to(&self.dev, SIDES[side], SET_GYRO, sub, data).is_some_and(|d| d.first() == Some(&0))
     }
 
-    /// Sensori di movimento accesi (`FEATURE_IMU_ENABLE` del driver Linux).
+    /// Sensori di movimento accesi (`GetGyroEnable` di Legion Space).
     pub fn imu(&self, side: usize) -> Option<bool> {
         if !self.confirmed {
             return None;
@@ -361,7 +373,7 @@ impl Lights {
     }
 
     pub fn set_gyro_target(&self, side: usize, target: usize) -> bool {
-        self.gyro_set(side, GYRO_OUTPUT, &[target.min(2) as u8 + 1])
+        self.gyro_set(side, GYRO_OUTPUT, &[target.min(3) as u8 + 1])
     }
 
     pub fn set_gyro_hold(&self, side: usize, hold: usize) -> bool {
@@ -371,12 +383,21 @@ impl Lights {
         }
     }
 
-    pub fn set_gyro_sensitivity(&self, side: usize, v: u32) -> bool {
-        self.gyro_set(side, GYRO_MAP, &gyro_map(v.max(1), None))
+    /// `mouse`: il controller usa una mappa diversa per mouse e levette.
+    pub fn set_gyro_sensitivity(&self, side: usize, v: u32, mouse: bool) -> bool {
+        if mouse {
+            self.gyro_set(side, GYRO_MOUSE_MAP, &gyro_mouse_map(v.max(1), None))
+        } else {
+            self.gyro_set(side, GYRO_MAP, &gyro_map(v.max(1), None))
+        }
     }
 
-    pub fn set_gyro_invert(&self, side: usize, x: bool, y: bool) -> bool {
-        self.gyro_set(side, GYRO_MAP, &gyro_map(0, Some((x, y))))
+    pub fn set_gyro_invert(&self, side: usize, x: bool, y: bool, mouse: bool) -> bool {
+        if mouse {
+            self.gyro_set(side, GYRO_MOUSE_MAP, &gyro_mouse_map(0, Some((x, y))))
+        } else {
+            self.gyro_set(side, GYRO_MAP, &gyro_map(0, Some((x, y))))
+        }
     }
 
     /// Assegna un'azione a un tasto posteriore (indici di `BACK` e `REMAP`).
@@ -452,7 +473,18 @@ pub fn report() -> String {
                 s += &format!("Stato letto: {c:?}\r\n");
             }
             s += &format!("{:?}\r\n", l.controls());
-            s += &format!("Sensori di movimento: sinistro {:?}, destro {:?}\r\n", l.imu(0), l.imu(1));
+            for (side, name) in ["sinistro", "destro"].iter().enumerate() {
+                let get = |sub: u8| if l.confirmed { request_to(&l.dev, SIDES[side], GET_GYRO, sub, &[]) } else { None };
+                let short = |r: Option<Vec<u8>>| r.map(|r| r.into_iter().take(14).collect::<Vec<u8>>());
+                s += &format!(
+                    "Giroscopio {name}: acceso {:?}, uscita {:?}, mappa mouse {:?}, mappa levetta {:?}, tasto {:?}\r\n",
+                    l.imu(side),
+                    short(get(GYRO_OUTPUT)),
+                    short(get(GYRO_MOUSE_MAP)),
+                    short(get(GYRO_MAP)),
+                    short(get(GYRO_TRIGGER)),
+                );
+            }
         }
     }
     // un rapporto di ingresso per collezione, per controllare tasti e cariche
@@ -473,6 +505,12 @@ mod tests {
     fn gyro_map_leaves_other_fields_unchanged() {
         assert_eq!(gyro_map(40, None), [0, 0, 0, 40, 40, 255, 255, 255, 255, 0, 0, 255]);
         assert_eq!(gyro_map(0, Some((true, false))), [0, 0, 0, 0, 0, 255, 255, 255, 255, 2, 1, 255]);
+    }
+
+    #[test]
+    fn gyro_mouse_map_leaves_other_fields_unchanged() {
+        assert_eq!(gyro_mouse_map(40, None), [0, 0, 40, 40, 0, 0]);
+        assert_eq!(gyro_mouse_map(0, Some((true, false))), [0, 0, 0, 0, 2, 1]);
     }
 
     #[test]

@@ -75,6 +75,11 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 - Cursori: tocco diretto e trascinamento fluido; le frecce muovono di 1 (più svelte tenendo premuto).
 - Home: Wi-Fi e Bluetooth separati; sezione Registrazione (avvia/ferma, ultimi 30 s, cattura, cartella video) tramite Game Bar.
 
+## Novità 0.13
+
+- Giroscopio corretto: i valori dell'uscita erano sfalsati di uno. Ora mouse e levette sono quelli di Legion Space, tutti gestiti dal firmware del controller.
+- Tre giroscopi indipendenti: sinistro, destro e corpo tablet (solo mouse, tramite i sensori di Windows).
+
 ## Novità 0.11
 
 - Giroscopio: interruttore acceso/spento e nuova modalità «Mouse», gestita da Goshell.

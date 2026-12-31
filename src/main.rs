@@ -1113,7 +1113,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
             if let Ok(e) = std::env::current_exe() {
-                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report());
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report() + &gyro::report());
             }
             return;
         }
