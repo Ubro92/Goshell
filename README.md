@@ -75,6 +75,10 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 - Cursori: tocco diretto e trascinamento fluido; le frecce muovono di 1 (più svelte tenendo premuto).
 - Home: Wi-Fi e Bluetooth separati; sezione Registrazione (avvia/ferma, ultimi 30 s, cattura, cartella video) tramite Game Bar.
 
+## Novità 0.15
+
+- Il mouse da giroscopio dei controller è mosso da Goshell leggendo i sensori (quello del firmware non muove il puntatore). Levetta sinistra e destra restano al firmware.
+
 ## Novità 0.14
 
 - Impostazioni → «Prova giroscopio dei pad»: verifica quale sequenza accende i sensori (`goshell-gyro.txt`).

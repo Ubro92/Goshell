@@ -539,9 +539,9 @@ impl App {
         }
         let mode = self.gyro_mode();
         v.push(Item::new(Id::GyroOn, Kind::Toggle(mode.is_some()), "Giroscopio").icon(ic::POWER));
-        let c = gyro::Config::load(&self.settings);
+        let c = gyro::Config::load(&self.settings, self.gyro_side);
         let (hold, sensitivity, invert_x, invert_y) = match self.gyro {
-            Some(g) if !tablet => (g.hold, g.sensitivity, g.invert_x, g.invert_y),
+            Some(g) if mode != Some(0) => (g.hold, g.sensitivity, g.invert_x, g.invert_y),
             _ => (c.hold, c.sensitivity, c.invert_x, c.invert_y),
         };
         // il tablet non ha levette: muove solo il mouse
@@ -562,11 +562,15 @@ impl App {
     }
 
     /// Indice in `GYRO_MODES` per il sensore scelto; `None` se è spento.
+    /// Il mouse è di Goshell, le levette del firmware.
     fn gyro_mode(&self) -> Option<usize> {
-        if self.gyro_side == TABLET {
-            return gyro::Config::load(&self.settings).on.then_some(0);
+        if gyro::Config::load(&self.settings, self.gyro_side).on {
+            return Some(0);
         }
-        self.gyro.and_then(|g| g.target.checked_sub(1))
+        if self.gyro_side == TABLET {
+            return None;
+        }
+        self.gyro.and_then(|g| g.target.checked_sub(1)).filter(|&m| m > 0)
     }
 
     fn saved_gyro_mode(&self) -> usize {
@@ -574,38 +578,32 @@ impl App {
     }
 
     fn set_gyro_mode(&mut self, mode: Option<usize>) {
-        if self.gyro_side == TABLET {
-            self.settings.set("tablet_gyro", mode.is_some() as u8);
+        let side = self.gyro_side;
+        self.settings.set(gyro::PREFIX[side], (mode == Some(0)) as u8);
+        if side == TABLET {
             return;
         }
         if let Some(m) = mode {
             self.settings.set("gyro_mode", m);
         }
-        let target = mode.map_or(0, |m| m + 1);
-        let side = self.gyro_side;
-        // prima i sensori, poi l'uscita; spento, si spengono anche loro
-        if target != 0 {
+        // uscita del firmware: solo per le levette
+        let target = mode.filter(|&m| m > 0).map_or(0, |m| m + 1);
+        if mode.is_some() {
             if let Some(l) = &self.lights {
                 l.set_imu(side, true);
             }
         }
         self.set_gyro(|g| g.target = target, |l, side, g| l.set_gyro_target(side, g.target));
-        if target == 0 && self.gyro.is_some_and(|g| g.target == 0) {
-            if let Some(l) = &self.lights {
-                l.set_imu(side, false);
-            }
-        }
-        // mouse e levette hanno valori separati: si rileggono
         self.read_gyro();
     }
 
-    /// Vero se è scelto il tablet (e allora il valore va in goshell.ini).
-    fn tablet_value(&mut self, key: &str, value: impl ToString) -> bool {
-        let tablet = self.gyro_side == TABLET;
-        if tablet {
-            self.settings.set(key, value);
+    /// Vero se il sensore scelto è un mouse di Goshell: il valore va in goshell.ini.
+    fn soft_value(&mut self, suffix: &str, value: impl ToString) -> bool {
+        let soft = self.gyro_side == TABLET || self.gyro_mode() == Some(0);
+        if soft {
+            self.settings.set(&format!("{}{suffix}", gyro::PREFIX[self.gyro_side]), value);
         }
-        tablet
+        soft
     }
 
     fn chord(&mut self, keys: &[VIRTUAL_KEY]) {
@@ -1008,8 +1006,8 @@ impl App {
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
             Id::GyroSens => {
-                if !self.tablet_value("tablet_gyro_sens", v.max(1)) {
-                    self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity, g.target == 1));
+                if !self.soft_value("_sens", v.max(1)) {
+                    self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity));
                 }
             }
             Id::LightSpeed => self.set_light(|c| c.speed = v),
@@ -1199,19 +1197,19 @@ impl App {
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
             Id::GyroInvertX => {
-                let v = !gyro::Config::load(&self.settings).invert_x;
-                if !self.tablet_value("tablet_gyro_x", v as u8) {
-                    self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y, g.target == 1));
+                let v = !gyro::Config::load(&self.settings, self.gyro_side).invert_x;
+                if !self.soft_value("_x", v as u8) {
+                    self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
                 }
             }
             Id::GyroInvertY => {
-                let v = !gyro::Config::load(&self.settings).invert_y;
-                if !self.tablet_value("tablet_gyro_y", v as u8) {
-                    self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y, g.target == 1));
+                let v = !gyro::Config::load(&self.settings, self.gyro_side).invert_y;
+                if !self.soft_value("_y", v as u8) {
+                    self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
                 }
             }
             Id::GyroSwap => {
-                let v = !gyro::Config::load(&self.settings).swap;
+                let v = !gyro::Config::load(&self.settings, self.gyro_side).swap;
                 self.settings.set("tablet_gyro_swap", v as u8);
             }
             Id::GyroSide => self.pick_segment(id, (self.gyro_side + 1) % GYRO_SOURCES.len()),
@@ -1407,7 +1405,7 @@ impl App {
             }
             Id::GyroTarget => self.set_gyro_mode(Some(i)),
             Id::GyroHold => {
-                if !self.tablet_value("tablet_gyro_hold", i) {
+                if !self.soft_value("_hold", i) {
                     self.set_gyro(|g| g.hold = i, |l, side, g| l.set_gyro_hold(side, g.hold));
                 }
             }

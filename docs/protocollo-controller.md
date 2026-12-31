@@ -133,7 +133,8 @@ Ricavati per analisi statica, in modo automatico: **non sono provati sull'hardwa
 
 - Luci: lettura e scrittura rispondono.
 - `0D 02` / `0E 02` (uscita del giroscopio): risponde. Valori della libreria: 1 spento, 2 mouse, 3 levetta sinistra, 4 levetta destra.
-- `03 05` / `04 05` (sensori accesi): risposta non chiara, da verificare con la prova.
+- `04 05` (sensori accesi) e `04 03` (invio dei sensori al PC), valore 1 acceso e 2 spento: con entrambi i dati compaiono nel rapporto di ingresso, byte 34-46 (sinistro) e 47-59 (destro).
+- Uscita "mouse" del firmware: accettata, ma sulla console di prova non muove il puntatore.
 
 ## Sensori dei controller: l'altra famiglia di comandi
 

@@ -78,13 +78,6 @@ fn gyro_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 12] {
     m
 }
 
-/// Mappa del mouse: [asse X, asse Y, sensibilità X, sensibilità Y, verso X, verso Y].
-fn gyro_mouse_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 6] {
-    let s = sensitivity.min(100) as u8;
-    let (x, y) = invert.map_or((0, 0), |(x, y)| (x as u8 + 1, y as u8 + 1));
-    [0, 0, s, s, x, y]
-}
-
 pub const PALETTE: [(u8, u8, u8); 10] =
     [(255, 0, 0), (255, 90, 0), (255, 200, 0), (0, 255, 40), (0, 220, 255), (0, 60, 255), (160, 0, 255), (255, 255, 255), (255, 0, 120), (120, 255, 0)];
 
@@ -336,19 +329,16 @@ impl Lights {
         if !(1..=4).contains(&target) {
             return None;
         }
-        // il mouse ha una mappa sua: [.., sensibilità, .., verso X, verso Y]
-        let mouse = target == 2;
-        let map = get(if mouse { GYRO_MOUSE_MAP } else { GYRO_MAP }).unwrap_or_default();
-        let (sens, x, y) = if mouse { (2, 4, 5) } else { (3, 9, 10) };
+        let map = get(GYRO_MAP).unwrap_or_default();
         let at = |i: usize| map.get(i).copied().unwrap_or(0);
         // [numero di tasti + 1, codice]
         let trigger = get(GYRO_TRIGGER).unwrap_or_default();
         let code = if trigger.first() == Some(&2) { trigger.get(1).copied().unwrap_or(0) } else { 0 };
         Some(Gyro {
             target: target as usize - 1,
-            sensitivity: Some(at(sens) as u32).filter(|s| (1..=100).contains(s)).unwrap_or(50),
-            invert_x: at(x) == 2,
-            invert_y: at(y) == 2,
+            sensitivity: Some(at(3) as u32).filter(|s| (1..=100).contains(s)).unwrap_or(50),
+            invert_x: at(9) == 2,
+            invert_y: at(10) == 2,
             hold: GYRO_HOLD.iter().position(|h| h.1 == code).unwrap_or(0),
         })
     }
@@ -372,6 +362,11 @@ impl Lights {
         self.confirmed && request_to(&self.dev, SIDES[side], 0x04, 0x05, &[if on { 1 } else { 2 }]).is_some()
     }
 
+    /// `SetGyroSensorDataReport2SpaceEnable`: senza, i sensori non arrivano al PC.
+    pub fn set_imu_report(&self, side: usize, on: bool) -> bool {
+        self.confirmed && request_to(&self.dev, SIDES[side], 0x04, 0x03, &[if on { 1 } else { 2 }]).is_some()
+    }
+
     pub fn set_gyro_target(&self, side: usize, target: usize) -> bool {
         self.gyro_set(side, GYRO_OUTPUT, &[target.min(3) as u8 + 1])
     }
@@ -383,21 +378,12 @@ impl Lights {
         }
     }
 
-    /// `mouse`: il controller usa una mappa diversa per mouse e levette.
-    pub fn set_gyro_sensitivity(&self, side: usize, v: u32, mouse: bool) -> bool {
-        if mouse {
-            self.gyro_set(side, GYRO_MOUSE_MAP, &gyro_mouse_map(v.max(1), None))
-        } else {
-            self.gyro_set(side, GYRO_MAP, &gyro_map(v.max(1), None))
-        }
+    pub fn set_gyro_sensitivity(&self, side: usize, v: u32) -> bool {
+        self.gyro_set(side, GYRO_MAP, &gyro_map(v.max(1), None))
     }
 
-    pub fn set_gyro_invert(&self, side: usize, x: bool, y: bool, mouse: bool) -> bool {
-        if mouse {
-            self.gyro_set(side, GYRO_MOUSE_MAP, &gyro_mouse_map(0, Some((x, y))))
-        } else {
-            self.gyro_set(side, GYRO_MAP, &gyro_map(0, Some((x, y))))
-        }
+    pub fn set_gyro_invert(&self, side: usize, x: bool, y: bool) -> bool {
+        self.gyro_set(side, GYRO_MAP, &gyro_map(0, Some((x, y))))
     }
 
     /// Assegna un'azione a un tasto posteriore (indici di `BACK` e `REMAP`).
@@ -574,12 +560,6 @@ mod tests {
     fn gyro_map_leaves_other_fields_unchanged() {
         assert_eq!(gyro_map(40, None), [0, 0, 0, 40, 40, 255, 255, 255, 255, 0, 0, 255]);
         assert_eq!(gyro_map(0, Some((true, false))), [0, 0, 0, 0, 0, 255, 255, 255, 255, 2, 1, 255]);
-    }
-
-    #[test]
-    fn gyro_mouse_map_leaves_other_fields_unchanged() {
-        assert_eq!(gyro_mouse_map(40, None), [0, 0, 40, 40, 0, 0]);
-        assert_eq!(gyro_mouse_map(0, Some((true, false))), [0, 0, 0, 0, 2, 1]);
     }
 
     #[test]
