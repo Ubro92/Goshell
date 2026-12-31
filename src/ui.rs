@@ -58,6 +58,7 @@ pub enum Id {
     GyroInvertX,
     GyroInvertY,
     GyroSwap,
+    GyroTest,
     SleepSet,
     LightMine,
     Map,

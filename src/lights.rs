@@ -497,6 +497,75 @@ pub fn report() -> String {
     s
 }
 
+/// Legge i rapporti di ingresso per `secs`: quanti, quali byte dal 14 in poi
+/// cambiano, di quanto si sposta il puntatore.
+fn sample(dev: &Dev, secs: u64) -> String {
+    let cursor = || {
+        let mut p = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+        }
+        (p.x, p.y)
+    };
+    let (mut n, mut first, mut last): (u32, Option<Vec<u8>>, Vec<u8>) = (0, None, vec![]);
+    let mut changed = [false; 64];
+    let (mut at, mut path) = (cursor(), 0);
+    dev.flush();
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        let Some(r) = dev.read(100) else { continue };
+        if r.len() < 3 || r[2] != 0x74 {
+            continue;
+        }
+        n += 1;
+        let base = first.get_or_insert_with(|| r.clone());
+        for i in 14..r.len().min(64) {
+            changed[i] |= r[i] != base[i];
+        }
+        last = r;
+        let now = cursor();
+        path += (now.0 - at.0).abs() + (now.1 - at.1).abs();
+        at = now;
+    }
+    let which: Vec<String> = (14..64).filter(|&i| changed[i]).map(|i| i.to_string()).collect();
+    let hex: Vec<String> = last.iter().take(64).map(|b| format!("{b:02X}")).collect();
+    format!("  rapporti {n}, puntatore {path} px\r\n  byte che cambiano: {}\r\n  ultimo: {}\r\n", which.join(" "), hex.join(" "))
+}
+
+/// Prova sul campo di quale sequenza accende i sensori dei controller.
+/// Va mossi entrambi i controller per tutta la durata; poi rimette com'era.
+pub fn gyro_test() -> String {
+    let mut s = format!("Goshell {} - prova giroscopio\r\n", env!("CARGO_PKG_VERSION"));
+    let Some(l) = Lights::open() else { return s + "controller non trovati\r\n" };
+    if !l.confirmed {
+        return s + "il controller non risponde al protocollo nuovo\r\n";
+    }
+    for (side, name) in ["sinistro", "destro"].iter().enumerate() {
+        let id = SIDES[side];
+        let ask = |command: u8, sub: u8, data: &[u8]| request_to(&l.dev, id, command, sub, data).map(|r| r.into_iter().take(4).collect::<Vec<u8>>());
+        let classic = |sub: u8, value: u8| l.dev.write(&[0x05, 0x06, 0x6a, sub, id, value, 0x01], 0xCD);
+        let imu = l.imu(side);
+        let output = ask(GET_GYRO, GYRO_OUTPUT, &[]).and_then(|r| r.first().copied());
+        s += &format!("\r\n== {name} ==\r\nprima: sensori {:?}, al PC {:?}, uscita {output:?}\r\n", ask(0x03, 0x05, &[]), ask(0x03, 0x03, &[]));
+        s += "A) com'è\r\n";
+        s += &sample(&l.dev, 2);
+        let replies = (ask(0x04, 0x05, &[1]), ask(0x04, 0x03, &[1]), ask(SET_GYRO, GYRO_OUTPUT, &[2]));
+        s += &format!("B) comandi Legion Space, uscita mouse: risposte {replies:?}, sensori {:?}\r\n", ask(0x03, 0x05, &[]));
+        s += &sample(&l.dev, 4);
+        let sent = (classic(0x02, 0x01), classic(0x07, 0x02));
+        s += &format!("C) in più i comandi classici: inviati {sent:?}, sensori {:?}\r\n", ask(0x03, 0x05, &[]));
+        s += &sample(&l.dev, 4);
+        classic(0x07, 0x01);
+        if let Some(o) = output {
+            ask(SET_GYRO, GYRO_OUTPUT, &[o]);
+        }
+        if imu == Some(false) {
+            l.set_imu(side, false);
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

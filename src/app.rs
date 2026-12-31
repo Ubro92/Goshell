@@ -488,6 +488,7 @@ impl App {
                     };
                     v.push(Item::info("Tipo di dispositivo (DeviceForm)", form));
                     v.push(Item::new(Id::Diag, Kind::Button("›".into()), "Salva diagnostica").desc("goshell-diag.txt, accanto al programma").icon(ic::EDIT));
+                    v.push(Item::new(Id::GyroTest, Kind::Button("›".into()), "Prova giroscopio dei pad").desc("20 secondi muovendoli: goshell-gyro.txt").icon(ic::GAMES));
                     v.push(Item::new(Id::Quit, Kind::Button(String::new()), "Esci da Goshell").icon(ic::POWER));
                 }
             },
@@ -1130,6 +1131,15 @@ impl App {
             Id::Covers => {
                 let v = !self.settings.flag("covers", true);
                 self.settings.set("covers", v as u8);
+            }
+            Id::GyroTest => {
+                self.say("Muovi i due controller senza fermarti per 20 secondi");
+                std::thread::spawn(|| {
+                    let text = lights::gyro_test();
+                    if let Ok(e) = std::env::current_exe() {
+                        let _ = std::fs::write(e.with_file_name("goshell-gyro.txt"), text);
+                    }
+                });
             }
             Id::Diag => {
                 let ok = std::env::current_exe().is_ok_and(|e| std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::report() + &lights::report() + &gyro::report()).is_ok());
