@@ -15,6 +15,7 @@ mod pad;
 mod role;
 mod settings;
 mod gyro;
+mod radio;
 mod svg;
 mod sys;
 mod task;
@@ -34,6 +35,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Input::Pointer::GetPointerType;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::*;
@@ -56,6 +58,8 @@ const TIMER_PAD: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
 const TIMER_LIGHTS: usize = 4;
+const TIMER_APPLY: usize = 8;
+const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
 const WIDTH: f32 = 460.0;
 
 /// Stato della finestra aperta (tutto liberato alla chiusura).
@@ -73,6 +77,7 @@ struct Touch {
     scroll: f32,
     hit: Option<(ui::Hit, f32, f32)>,
     dragging: bool,
+    sliding: bool,
 }
 
 thread_local! {
@@ -213,6 +218,9 @@ fn idle_check() {
 
 fn run(e: Effect) {
     match e {
+        Effect::ApplySoon => unsafe {
+            SetTimer(MAIN.get(), TIMER_APPLY, 140, None);
+        },
         Effect::Hide => hide(),
         Effect::Redraw => {
             if let Some(h) = drawer_hwnd() {
@@ -722,6 +730,7 @@ fn show() {
             a.cpu.sample();
             a.lenovo = lenovo::Lenovo::open();
             a.read_fan();
+            radio::refresh();
             a.set_tab(0);
         });
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -737,6 +746,7 @@ fn show() {
 fn hide() {
     let Some(d) = DRAWER.with(|d| d.try_borrow_mut().ok().and_then(|mut d| d.take())) else { return };
     with_app(|a| {
+        a.flush();
         a.cancel_keep();
         a.open = false;
         a.items = vec![];
@@ -836,6 +846,68 @@ fn track_of(focus: usize) -> Option<(f32, f32)> {
     APP.with(|a| a.try_borrow().ok()?.as_ref()?.layout.tracks.iter().find(|t| t.0 == focus).map(|t| (t.1.x, t.1.w)))
 }
 
+fn by_finger(wp: WPARAM) -> bool {
+    let mut kind = POINTER_INPUT_TYPE::default();
+    unsafe { GetPointerType((wp.0 & 0xffff) as u32, &mut kind) }.is_ok() && (kind == PT_TOUCH || kind == PT_PEN)
+}
+
+fn touch_down(x: f32, y: f32) {
+    let (hit, scroll) = APP.with(|a| {
+        let a = a.try_borrow().ok();
+        let app = a.as_ref().and_then(|a| a.as_ref());
+        let hit = app.and_then(|a| a.layout.hits.iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1));
+        (hit, app.map_or(0.0, |a| a.scroll))
+    });
+    TOUCH.set(Some(Touch { x, y, scroll, hit: hit.map(|h| (h, x, y)), dragging: false, sliding: false }));
+}
+
+/// Il primo movimento decide: in orizzontale su un cursore lo muove, in verticale scorre.
+fn touch_move(hwnd: HWND, x: f32, y: f32) {
+    let Some(mut t) = TOUCH.get() else { return };
+    let (dx, dy) = ((x - t.x).abs(), (y - t.y).abs());
+    let slider = match t.hit {
+        Some((h @ ui::Hit::Row { focus, part: ui::Part::Slider }, ..)) => Some((h, focus)),
+        _ => None,
+    };
+    if !t.dragging && !t.sliding {
+        if slider.is_some() && dx > 4.0 && dx >= dy {
+            t.sliding = true;
+        } else if dy > 10.0 || dx > 24.0 {
+            t.dragging = true;
+        }
+        TOUCH.set(Some(t));
+    }
+    if t.sliding {
+        if let Some((h, focus)) = slider {
+            press(h, x, track_of(focus));
+        }
+    } else if t.dragging {
+        with_app(|a| {
+            a.scroll = (t.scroll + t.y - y).clamp(0.0, a.layout.max_scroll);
+            a.redraw();
+        });
+    } else {
+        return;
+    }
+    // si ridisegna subito, anche se altri movimenti sono già in coda
+    unsafe {
+        let _ = UpdateWindow(hwnd);
+    }
+}
+
+fn touch_up() {
+    let Some(Touch { hit: Some((h, x, _)), dragging, sliding, .. }) = TOUCH.take() else { return };
+    if let (ui::Hit::Row { focus, part: ui::Part::Slider }, false) = (h, dragging) {
+        // un tocco senza trascinare porta il cursore in quel punto
+        if !sliding {
+            press(h, x, track_of(focus));
+        }
+        with_app(|a| a.flush());
+    } else if !dragging {
+        press(h, x, None);
+    }
+}
+
 unsafe extern "system" fn drawer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => paint(hwnd),
@@ -865,46 +937,32 @@ unsafe extern "system" fn drawer_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONDOWN => {
             let (x, y) = point(hwnd, lp);
-            let (hit, scroll) = APP.with(|a| {
-                let a = a.try_borrow().ok();
-                let app = a.as_ref().and_then(|a| a.as_ref());
-                let hit = app.and_then(|a| a.layout.hits.iter().rev().find(|h| h.0.has(x, y)).map(|h| h.1));
-                (hit, app.map_or(0.0, |a| a.scroll))
-            });
             SetCapture(hwnd);
-            let slider = matches!(hit, Some(ui::Hit::Row { part: ui::Part::Slider, .. }));
-            TOUCH.set(Some(Touch { x, y, scroll, hit: hit.map(|h| (h, x, y)), dragging: false }));
-            if let (true, Some(h @ ui::Hit::Row { focus, .. })) = (slider, hit) {
-                press(h, x, track_of(focus));
-            }
+            touch_down(x, y);
         }
         WM_MOUSEMOVE => {
-            if let Some(mut t) = TOUCH.get() {
-                let (x, y) = point(hwnd, lp);
-                match t.hit {
-                    Some((h @ ui::Hit::Row { focus, part: ui::Part::Slider }, ..)) => press(h, x, track_of(focus)),
-                    _ => {
-                        if t.dragging || (y - t.y).abs() > 10.0 || (x - t.x).abs() > 24.0 {
-                            t.dragging = true;
-                            TOUCH.set(Some(t));
-                            with_app(|a| {
-                                a.scroll = (t.scroll + t.y - y).clamp(0.0, a.layout.max_scroll);
-                                a.redraw();
-                            });
-                        }
-                    }
-                }
-            }
+            let (x, y) = point(hwnd, lp);
+            touch_move(hwnd, x, y);
         }
         WM_LBUTTONUP => {
-            let t = TOUCH.take();
             let _ = ReleaseCapture();
-            if let Some(Touch { hit: Some((h, x, _)), dragging: false, .. }) = t {
-                if !matches!(h, ui::Hit::Row { part: ui::Part::Slider, .. }) {
-                    press(h, x, None);
-                }
+            touch_up();
+        }
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if by_finger(wp) => {
+            // qui le coordinate sono dello schermo
+            let mut p = POINT { x: (lp.0 & 0xffff) as i16 as i32, y: ((lp.0 >> 16) & 0xffff) as i16 as i32 };
+            let _ = ScreenToClient(hwnd, &mut p);
+            let k = GetDpiForWindow(hwnd) as f32 / 96.0;
+            let (x, y) = (p.x as f32 / k, p.y as f32 / k);
+            match msg {
+                WM_POINTERDOWN => touch_down(x, y),
+                WM_POINTERUPDATE => touch_move(hwnd, x, y),
+                _ => touch_up(),
             }
         }
+        WM_POINTERCAPTURECHANGED => TOUCH.set(None),
+        // niente attesa di «pressione prolungata» né gesti a scatto
+        WM_TABLET_QUERYSYSTEMGESTURESTATUS => return LRESULT(0x0001_0019),
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
             with_app(|a| {
@@ -960,6 +1018,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 } else {
                     apply_lights();
                 }
+            }
+            TIMER_APPLY => {
+                let _ = KillTimer(hwnd, TIMER_APPLY);
+                with_app(|a| a.flush());
             }
             TIMER_KEYS => {
                 let _ = KillTimer(hwnd, TIMER_KEYS);

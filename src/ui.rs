@@ -84,12 +84,16 @@ pub enum Id {
     Wallpaper,
     Clip,
     Record,
-    QuickPanel,
     Notifications,
     Project,
     WinSettings,
     CloseApp,
     GyroMouse,
+    Wifi,
+    Bluetooth,
+    RecordLast,
+    RecordShot,
+    RecordFolder,
     GyroOn,
     /// Riga della personalizzazione dei tasti rapidi.
     Tile(usize),
@@ -102,7 +106,7 @@ pub enum Kind {
     Order(bool),
     /// Fino a quattro caselle affiancate, per scegliere un tasto.
     Grid(Vec<(Id, &'static str, bool)>),
-    Slider { v: u32, min: u32, max: u32, step: u32, unit: &'static str },
+    Slider { v: u32, min: u32, max: u32, unit: &'static str },
     Seg { options: Vec<&'static str>, sel: Option<usize> },
     /// Riga premibile con un valore a destra.
     Button(String),

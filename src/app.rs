@@ -2,6 +2,7 @@
 //! wndproc: quelle passano da `Effect`, eseguiti dopo aver rilasciato lo stato.
 use crate::gyro;
 use crate::input;
+use crate::radio;
 use crate::library::{self, data::Data, scan::Game};
 use crate::optiscaler;
 use crate::keys;
@@ -15,6 +16,8 @@ use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 pub enum Effect {
+    /// Fra un attimo chiamare `flush`.
+    ApplySoon,
     Hide,
     Redraw,
     /// Chiude la tendina e poi invia la scorciatoia.
@@ -75,10 +78,11 @@ const GYRO_MODES: [&str; 3] = ["Mouse", "Levetta S", "Levetta D"];
 
 const MAP_PAGES: [&str; 4] = ["Dietro", "Legion", "Combo", "Prova"];
 
-const QUICK: [(&str, &str, bool); 9] = [
+const QUICK: [(&str, &str, bool); 10] = [
     ("lib", "Libreria giochi", true),
     ("stats", "Valori in tempo reale", true),
     ("keys", "Tasti rapidi", true),
+    ("rec", "Registrazione", true),
     ("mode", "Modalità energetica", true),
     ("bri", "Luminosità", true),
     ("vol", "Volume", true),
@@ -91,14 +95,14 @@ const QUICK: [(&str, &str, bool); 9] = [
 const TILES: [(&str, &str, bool); 14] = [
     ("mute", "Muto", true),
     ("mic", "Microfono", true),
+    ("wifi", "Wi-Fi", true),
+    ("bt", "Bluetooth", true),
     ("gyro", "Mouse gyro", true),
     ("keyboard", "Tastiera", true),
     ("shot", "Schermata", true),
     ("clip", "Ritaglio", true),
     ("desktop", "Desktop", true),
     ("tasks", "Attività", true),
-    ("record", "Registra", false),
-    ("panel", "Wi-Fi e BT", false),
     ("notif", "Notifiche", false),
     ("project", "Proietta", false),
     ("winset", "Impostazioni", false),
@@ -160,6 +164,8 @@ pub struct App {
     /// Presente solo a tendina aperta, da amministratore, su modello supportato.
     pub lenovo: Option<Lenovo>,
     fan: Option<[u32; 10]>,
+    /// Valore di un cursore non ancora scritto.
+    pending: Option<(Id, u32)>,
     /// Aperto alla prima visita della scheda Luci, chiuso con la tendina.
     pub lights: Option<Lights>,
     pub light: lights::Config,
@@ -202,6 +208,7 @@ impl App {
             follow_focus: false,
             lenovo: None,
             fan: None,
+            pending: None,
             lights: None,
             light: Default::default(),
             controls: Default::default(),
@@ -252,6 +259,13 @@ impl App {
             out.retain(|o| o.0 != 0);
             out.insert(0, (0, true));
         }
+        // la registrazione, nuova, compare sotto i tasti rapidi e non in fondo
+        if !saved.is_empty() && !saved.split(',').any(|p| p.starts_with("rec:")) {
+            let rec = QUICK.iter().position(|q| q.0 == "rec").unwrap_or(0);
+            out.retain(|o| o.0 != rec);
+            let at = out.iter().position(|o| QUICK[o.0].0 == "keys").map_or(out.len(), |p| p + 1);
+            out.insert(at, (rec, true));
+        }
         out
     }
     fn save_quick(&mut self, q: &[(usize, bool)]) {
@@ -278,8 +292,8 @@ impl App {
             "clip" => (Id::Clip, ic::CUT, "Ritaglio", false),
             "desktop" => (Id::Desktop, ic::FULLSCREEN, "Desktop", false),
             "tasks" => (Id::Tasks, ic::WINDOWS, "Attività", false),
-            "record" => (Id::Record, ic::RECORD, "Registra", false),
-            "panel" => (Id::QuickPanel, ic::OPTIONS, "Wi-Fi e BT", false),
+            "wifi" => (Id::Wifi, ic::WIFI, "Wi-Fi", radio::state(radio::WIFI)?),
+            "bt" => (Id::Bluetooth, ic::BLUETOOTH, "Bluetooth", radio::state(radio::BLUETOOTH)?),
             "notif" => (Id::Notifications, ic::ALERT, "Notifiche", false),
             "project" => (Id::Project, ic::PROJECT, "Proietta", false),
             "winset" => (Id::WinSettings, ic::SETTINGS, "Impostazioni", false),
@@ -305,18 +319,35 @@ impl App {
             }),
             "bri" => {
                 if let Some(v) = sys::brightness() {
-                    out.push(Item::new(Id::Brightness, Kind::Slider { v, min: 0, max: 100, step: 5, unit: "%" }, "Luminosità").icon(ic::SUN));
+                    out.push(Item::new(Id::Brightness, Kind::Slider { v, min: 0, max: 100, unit: "%" }, "Luminosità").icon(ic::SUN));
                 }
             }
             "vol" => {
                 if let Some(v) = sys::volume() {
-                    out.push(Item::new(Id::Volume, Kind::Slider { v, min: 0, max: 100, step: 5, unit: "%" }, "Volume").icon(ic::SPEAKER));
+                    out.push(Item::new(Id::Volume, Kind::Slider { v, min: 0, max: 100, unit: "%" }, "Volume").icon(ic::SPEAKER));
                 }
             }
             "keys" => {
                 let tiles: Vec<_> = self.tiles().into_iter().filter(|t| t.1).filter_map(|t| self.tile(TILES[t.0].0)).collect();
                 for row in tiles.chunks(4) {
                     out.push(Item::new(Id::None, Kind::Tiles(row.to_vec()), ""));
+                }
+            }
+            "rec" => {
+                out.push(Item::header("Registrazione"));
+                if sys::gamebar_disabled() {
+                    out.push(Item::info("Game Bar disattivata", "Riattivala dalla scheda Sistema per registrare"));
+                } else {
+                    out.push(Item::new(
+                        Id::None,
+                        Kind::Tiles(vec![
+                            (Id::Record, ic::RECORD, "Avvia/ferma", false),
+                            (Id::RecordLast, ic::HISTORY, "Ultimi 30 s", false),
+                            (Id::RecordShot, ic::CAMERA, "Cattura", false),
+                            (Id::RecordFolder, ic::FOLDER, "Video", false),
+                        ]),
+                        "",
+                    ));
                 }
             }
             "res" | "hz" => {
@@ -389,7 +420,7 @@ impl App {
                     v.push(Item::new(Id::None, Kind::Curve(c.to_vec()), ""));
                     for (i, p) in c.into_iter().enumerate() {
                         let name = format!("A {} °C", (i + 1) * 10);
-                        v.push(Item::new(Id::FanPoint(i), Kind::Slider { v: p, min: 20, max: 100, step: 5, unit: "%" }, name));
+                        v.push(Item::new(Id::FanPoint(i), Kind::Slider { v: p, min: 20, max: 100, unit: "%" }, name));
                     }
                 }
             }
@@ -479,7 +510,7 @@ impl App {
         if let Some(m) = self.controls.sleep.filter(|&m| m > 60) {
             v.push(Item::new(Id::SleepSet, Kind::Button(format!("{m} ›")), "Sospensione da inattivi").desc("Valore fuori scala: premi per metterla a 15 min").icon(ic::POWER));
         } else if let Some(m) = self.controls.sleep {
-            v.push(Item::new(Id::PadSleep, Kind::Slider { v: m.clamp(1, 60), min: 1, max: 60, step: 1, unit: " min" }, "Sospensione da inattivi").icon(ic::POWER));
+            v.push(Item::new(Id::PadSleep, Kind::Slider { v: m.clamp(1, 60), min: 1, max: 60, unit: " min" }, "Sospensione da inattivi").icon(ic::POWER));
         }
         v.push(Item::info(
             if l.confirmed { "Firmware 2025" } else { "Protocollo classico" },
@@ -511,7 +542,7 @@ impl App {
         };
         let holds = lights::GYRO_HOLD.iter().map(|h| h.0).collect();
         v.push(Item::new(Id::GyroHold, Kind::Seg { options: holds, sel: Some(hold) }, "Attivo tenendo premuto").icon(ic::GAMES));
-        v.push(Item::new(Id::GyroSens, Kind::Slider { v: sensitivity, min: 1, max: 100, step: 5, unit: "" }, "Sensibilità").icon(ic::SPEED));
+        v.push(Item::new(Id::GyroSens, Kind::Slider { v: sensitivity, min: 1, max: 100, unit: "" }, "Sensibilità").icon(ic::SPEED));
         v.push(Item::new(Id::GyroInvertX, Kind::Toggle(invert_x), "Inverti orizzontale").icon(ic::SYNC));
         v.push(Item::new(Id::GyroInvertY, Kind::Toggle(invert_y), "Inverti verticale").icon(ic::SYNC));
     }
@@ -742,9 +773,9 @@ impl App {
                 v.push(Item::new(Id::LightColor, Kind::Swatches { colors: &lights::PALETTE, sel: c.color }, "Colore").icon(ic::EDIT));
             }
         }
-        v.push(Item::new(Id::LightBri, Kind::Slider { v: c.brightness, min: 0, max: 100, step: 5, unit: "%" }, "Luminosità").icon(ic::SUN));
+        v.push(Item::new(Id::LightBri, Kind::Slider { v: c.brightness, min: 0, max: 100, unit: "%" }, "Luminosità").icon(ic::SUN));
         if c.effect > 0 || c.pulsing() {
-            v.push(Item::new(Id::LightSpeed, Kind::Slider { v: c.speed, min: 0, max: 100, step: 5, unit: "%" }, "Velocità").icon(ic::SPEED));
+            v.push(Item::new(Id::LightSpeed, Kind::Slider { v: c.speed, min: 0, max: 100, unit: "%" }, "Velocità").icon(ic::SPEED));
         }
     }
 
@@ -805,7 +836,7 @@ impl App {
         if l.mode() == Some(lenovo::CUSTOM) {
             for (i, (name, _)) in lenovo::LIMITS.iter().enumerate() {
                 if let (Some(r), Some(cur)) = (l.ranges[i], l.limit(i)) {
-                    v.push(Item::new(Id::Limit(i), Kind::Slider { v: cur, min: r.min, max: r.max, step: r.step, unit: " W" }, *name));
+                    v.push(Item::new(Id::Limit(i), Kind::Slider { v: cur, min: r.min, max: r.max, unit: " W" }, *name));
                 }
             }
         }
@@ -943,7 +974,7 @@ impl App {
             Id::Brightness => sys::set_brightness(v),
             Id::FanPoint(i) => {
                 let Some(cur) = self.fan else { return };
-                let next = lenovo::shape(cur, i, (v + 2) / 5 * 5);
+                let next = lenovo::shape(cur, i, v);
                 if next != cur && self.write_fan(&next) {
                     self.settings.set("fan_mine", next.map(|p| p.to_string()).join(","));
                     self.settings.set("fan", "mine");
@@ -991,7 +1022,15 @@ impl App {
             Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
             Id::Clip => self.chord(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)]),
             Id::Record => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'R' as u16)]),
-            Id::QuickPanel => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]),
+            Id::Wifi => radio::toggle(radio::WIFI),
+            Id::Bluetooth => radio::toggle(radio::BLUETOOTH),
+            Id::RecordLast => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'G' as u16)]),
+            Id::RecordShot => self.chord(&[VK_LWIN, VK_MENU, VK_SNAPSHOT]),
+            Id::RecordFolder => {
+                let home = std::env::var("USERPROFILE").unwrap_or_default();
+                sys::open(&format!("{home}\\Videos\\Captures"));
+                self.effects.push(Effect::Hide);
+            }
             Id::Notifications => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
             Id::Project => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'P' as u16)]),
             Id::CloseApp => self.chord(&[VK_MENU, VK_F4]),
@@ -1229,14 +1268,41 @@ impl App {
         ok
     }
 
+    /// Muove un cursore: il disegno cambia subito. Luminosità e volume si applicano
+    /// mentre si muove; il resto (che interroga firmware e controller) quando ci si ferma.
+    fn slide(&mut self, row: usize, value: u32) {
+        let Some(item) = self.items.get_mut(row) else { return };
+        let id = item.id;
+        let Kind::Slider { v, .. } = &mut item.kind else { return };
+        if *v == value {
+            return;
+        }
+        *v = value;
+        if matches!(id, Id::Brightness | Id::Volume) {
+            self.set_slider(id, value);
+        } else {
+            self.pending = Some((id, value));
+            self.effects.push(Effect::ApplySoon);
+        }
+        self.redraw();
+    }
+
+    /// Scrive il valore rimasto in sospeso e rilegge lo stato.
+    pub fn flush(&mut self) {
+        if let Some((id, v)) = self.pending.take() {
+            self.set_slider(id, v);
+            self.refresh();
+        }
+    }
+
     fn adjust(&mut self, dir: i32) {
         let Some((row, _)) = self.focused() else { return };
         let Some(item) = self.items.get(row) else { return };
         let id = item.id;
         match &item.kind {
-            Kind::Slider { v, min, max, step, .. } => {
-                let v = (*v as i32 + dir * *step as i32).clamp(*min as i32, *max as i32) as u32;
-                self.set_slider(id, v);
+            Kind::Slider { v, min, max, .. } => {
+                let v = (*v as i32 + dir).clamp(*min as i32, *max as i32) as u32;
+                self.slide(row, v);
             }
             Kind::Seg { options, sel } => {
                 let n = options.len() as i32;
@@ -1376,6 +1442,9 @@ impl App {
     }
 
     pub fn nav(&mut self, n: Nav) {
+        if !matches!(n, Nav::Left | Nav::Right) {
+            self.flush();
+        }
         let count = self.layout.focus.len();
         match n {
             Nav::Up | Nav::Down => {
@@ -1406,6 +1475,10 @@ impl App {
             }
             Nav::Left | Nav::Right => {
                 let d = if matches!(n, Nav::Left) { -1 } else { 1 };
+                if matches!(self.focused().and_then(|(r, _)| self.items.get(r)), Some(Item { kind: Kind::Slider { .. }, .. })) {
+                    self.adjust(d);
+                    return;
+                }
                 // nella griglia sinistra/destra spostano il fuoco
                 match self.focused().and_then(|(r, _)| self.items.get(r)) {
                     Some(Item { kind: Kind::Tiles(_) | Kind::Grid(_), .. }) => {
@@ -1449,12 +1522,12 @@ impl App {
                 _ => self.pick_segment(id, i),
             },
             Part::Slider => {
-                if let Kind::Slider { min, max, step, .. } = item.kind {
+                if let Kind::Slider { min, max, .. } = item.kind {
                     let raw = frac.clamp(0.0, 1.0) * (max - min) as f32;
-                    // cursori in percentuale continui, watt a scatti
-                    let s = if max == 100 { 1 } else { step };
-                    self.set_slider(id, min + (raw / s as f32).round() as u32 * s);
+                    self.slide(row, min + raw.round() as u32);
                 }
+                // niente rilettura completa: rallenterebbe il trascinamento
+                return;
             }
             Part::Body => {
                 if !matches!(item.kind, Kind::Slider { .. } | Kind::Seg { .. } | Kind::Swatches { .. } | Kind::Mine { .. }) {
@@ -1477,6 +1550,10 @@ impl App {
         if self.message.as_ref().is_some_and(|m| Instant::now() >= m.1) {
             self.message = None;
         }
-        self.refresh();
+        if self.pending.is_none() {
+            self.refresh();
+        } else {
+            self.redraw();
+        }
     }
 }

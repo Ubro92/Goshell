@@ -7,6 +7,7 @@ use windows::Win32::UI::Input::XboxController::*;
 pub struct Pad {
     prev: u16,
     repeat: Option<Instant>,
+    held_since: Option<Instant>,
     retry: [Option<Instant>; 4],
     combo_down: bool,
     wait_release: bool,
@@ -87,10 +88,13 @@ impl Pad {
                     ev.nav.push(*nav);
                     if i < 4 {
                         self.repeat = Some(now + Duration::from_millis(400));
+                        self.held_since = Some(now);
                     }
                 } else if i < 4 && b & bit.0 != 0 && self.repeat.is_some_and(|t| now >= t) {
                     ev.nav.push(*nav);
-                    self.repeat = Some(now + Duration::from_millis(120));
+                    // sinistra e destra muovono di 1: dopo un secondo si va più svelti
+                    let long = i >= 2 && self.held_since.is_some_and(|t| now - t > Duration::from_millis(1200));
+                    self.repeat = Some(now + Duration::from_millis(if long { 35 } else { 120 }));
                 }
             }
         }
