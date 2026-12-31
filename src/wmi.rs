@@ -1,6 +1,7 @@
 //! Il minimo di WMI che serve: query e chiamata di metodi con parametri uint32.
 use windows::core::{Result, BSTR, HSTRING, PCWSTR, VARIANT};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Variant::{InitVariantFromBuffer, VariantToInt32Array};
 use windows::Win32::System::Wmi::*;
 
 pub struct Wmi {
@@ -40,6 +41,13 @@ impl Wmi {
     }
 
     pub fn call(&self, class: &str, path: &str, method: &str, inputs: &[(&str, u32)], output: Option<&str>) -> Result<Option<u32>> {
+        let inputs: Vec<(&str, VARIANT)> = inputs.iter().map(|(n, v)| (*n, VARIANT::from(*v as i32))).collect();
+        let result = self.exec(class, path, method, &inputs)?;
+        Ok(output.and_then(|name| result.as_ref().and_then(|r| number(r, name))))
+    }
+
+    /// Chiamata con parametri di qualunque tipo; restituisce l'oggetto dei risultati.
+    pub fn exec(&self, class: &str, path: &str, method: &str, inputs: &[(&str, VARIANT)]) -> Result<Option<IWbemClassObject>> {
         unsafe {
             let mut definition = None;
             self.svc.GetObject(&BSTR::from(class), WBEM_GENERIC_FLAG_TYPE(0), None, Some(&mut definition), None)?;
@@ -51,7 +59,7 @@ impl Wmi {
                 Some(s) if !inputs.is_empty() => {
                     let p = s.SpawnInstance(0)?;
                     for (name, value) in inputs {
-                        p.Put(&HSTRING::from(*name), 0, &VARIANT::from(*value as i32), 0)?;
+                        p.Put(&HSTRING::from(*name), 0, value, 0)?;
                     }
                     Some(p)
                 }
@@ -59,9 +67,25 @@ impl Wmi {
             };
             let mut result = None;
             self.svc.ExecMethod(&BSTR::from(path), &BSTR::from(method), WBEM_GENERIC_FLAG_TYPE(0), None, params.as_ref(), Some(&mut result), None)?;
-            Ok(output.and_then(|name| result.as_ref().and_then(|r| number(r, name))))
+            Ok(result)
         }
     }
+}
+
+/// Parametro `uint8[]`.
+pub fn bytes(b: &[u8]) -> Result<VARIANT> {
+    unsafe { InitVariantFromBuffer(b.as_ptr().cast(), b.len() as u32) }
+}
+
+/// Proprietà che contiene un elenco di interi.
+pub fn numbers(o: &IWbemClassObject, name: &str) -> Option<Vec<u32>> {
+    array(&property(o, name)?)
+}
+fn array(v: &VARIANT) -> Option<Vec<u32>> {
+    let mut out = [0i32; 64];
+    let mut n = 0;
+    unsafe { VariantToInt32Array(v, &mut out, &mut n) }.ok()?;
+    Some(out[..(n as usize).min(out.len())].iter().map(|&x| x as u32).collect())
 }
 
 fn property(o: &IWbemClassObject, name: &str) -> Option<VARIANT> {
@@ -78,6 +102,11 @@ pub fn number(o: &IWbemClassObject, name: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_arrays_keep_their_values() {
+        assert_eq!(array(&bytes(&[1, 0, 44, 100, 255]).unwrap()), Some(vec![1, 0, 44, 100, 255]));
+    }
 
     /// Verifica il passaggio dei parametri su una classe presente in ogni Windows.
     #[test]

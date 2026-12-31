@@ -697,8 +697,9 @@ impl App {
         }
         v.push(windows_mode());
         if let Some(on) = l.full_fan() {
-            v.push(Item::new(Id::FullFan, Kind::Toggle(on), "Ventola al massimo").icon(ic::SYNC));
+            v.push(Item::new(Id::FullFan, Kind::Toggle(on), "Ventola al massimo").desc("Usa la modalità Personal.").icon(ic::SYNC));
         }
+        v.push(Item::new(Id::FanReset, Kind::Button("Ripristina".into()), "Curva della ventola").desc("Se la ventola resta ferma").icon(ic::SYNC));
         if let Some(on) = l.charge_limit() {
             v.push(Item::new(Id::ChargeLimit, Kind::Toggle(on), "Ferma la ricarica all'80%").desc("Allunga la vita della batteria").icon(ic::POWER));
         }
@@ -872,6 +873,10 @@ impl App {
                 if !self.lenovo.as_ref().is_some_and(|l| l.full_fan().is_some_and(|on| l.set_full_fan(!on))) {
                     self.say("Il firmware non ha accettato la ventola");
                 }
+            }
+            Id::FanReset => {
+                let ok = self.lenovo.as_ref().is_some_and(|l| l.restore_fan_curve());
+                self.say(if ok { "Curva ventola ripristinata" } else { "Il firmware non ha accettato la curva" });
             }
             Id::Library => self.effects.push(Effect::Library),
             Id::Covers => {

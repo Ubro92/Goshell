@@ -2,11 +2,16 @@
 //! Identificativi: driver Linux `lenovo-wmi-gamezone` e `lenovo-wmi-other`.
 //! Le chiamate richiedono i permessi di amministratore.
 use crate::sys;
-use crate::wmi::{number, Wmi};
+use crate::wmi::{self, number, Wmi};
+use windows::core::VARIANT;
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 const GAMEZONE: &str = "LENOVO_GAMEZONE_DATA";
 const OTHER: &str = "LENOVO_OTHER_METHOD";
+const FAN: &str = "LENOVO_FAN_METHOD";
+
+/// Curva prudente (percentuale a 10, 20 ... 100 °C): è il minimo usato da hhd sulla Legion Go.
+pub const SAFE_CURVE: [u32; 10] = [44, 48, 55, 60, 71, 79, 87, 87, 100, 100];
 
 /// Modello su cui le scritture sono abilitate.
 pub const MODEL: &str = "83E1";
@@ -85,8 +90,49 @@ impl Lenovo {
     pub fn set_charge_limit(&self, on: bool) -> bool {
         self.set_feature(CHARGE_LIMIT, on as u32)
     }
+    /// Il controllore applica «al massimo» quando entra nella modalità personalizzata:
+    /// ci si (ri)entra dopo aver scritto il valore, conservando i limiti di potenza in uso.
     pub fn set_full_fan(&self, on: bool) -> bool {
-        self.set_feature(FULL_FAN, on as u32)
+        if !self.set_feature(FULL_FAN, on as u32) || self.full_fan() != Some(on) {
+            return false;
+        }
+        !on || self.enter_custom()
+    }
+
+    fn enter_custom(&self) -> bool {
+        let limits: [Option<u32>; 3] = std::array::from_fn(|i| self.limit(i));
+        if self.mode() == Some(CUSTOM) {
+            self.set_mode(1);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        if !self.set_mode(CUSTOM) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        for (i, v) in limits.into_iter().enumerate() {
+            if let (Some(r), Some(v)) = (self.ranges[i], v) {
+                self.write_limit(i, v.clamp(r.min, r.max));
+            }
+        }
+        true
+    }
+
+    /// (percentuali, temperature) della curva in uso.
+    pub fn fan_table(&self) -> Option<(Vec<u32>, Vec<u32>)> {
+        let path = self.wmi.instance(FAN)?;
+        let o = self.wmi.exec(FAN, &path, "Fan_Get_Table", &[("FanID", VARIANT::from(1u8)), ("SensorID", VARIANT::from(0u8))]).ok()??;
+        Some((wmi::numbers(&o, "FanTable")?, wmi::numbers(&o, "SensorTable")?))
+    }
+
+    /// Scrive `SAFE_CURVE`, torna al controllo automatico e rilegge per conferma.
+    pub fn restore_fan_curve(&self) -> bool {
+        let Some(path) = self.wmi.instance(FAN) else { return false };
+        let Ok(table) = wmi::bytes(&curve_bytes(&SAFE_CURVE)) else { return false };
+        self.set_feature(FULL_FAN, 0);
+        if !self.enter_custom() || self.wmi.exec(FAN, &path, "Fan_Set_Table", &[("FanTable", table)]).is_err() {
+            return false;
+        }
+        self.fan_table().is_some_and(|(speeds, _)| speeds == SAFE_CURVE)
     }
     fn set_feature(&self, id: u32, v: u32) -> bool {
         let Some(path) = self.other.as_ref() else { return false };
@@ -116,6 +162,16 @@ impl Lenovo {
     }
 }
 
+/// Formato di `Fan_Set_Table` verificato su 83E1: ventola 1, sensore 0, dieci valori a 16 bit dal byte 6.
+fn curve_bytes(speeds: &[u32; 10]) -> [u8; 64] {
+    let mut b = [0u8; 64];
+    b[0] = 1;
+    for (i, &v) in speeds.iter().enumerate() {
+        b[6 + i * 2..8 + i * 2].copy_from_slice(&(v as u16).to_le_bytes());
+    }
+    b
+}
+
 fn range(wmi: &Wmi, id: u32) -> Option<Range> {
     let o = wmi.first(&format!("SELECT * FROM LENOVO_CAPABILITY_DATA_01 WHERE IDs={id}"))?;
     let (min, max) = (number(&o, "MinValue")?, number(&o, "MaxValue")?);
@@ -140,7 +196,7 @@ pub fn report() -> String {
     match Wmi::connect("ROOT\\WMI") {
         Err(e) => s += &format!("WMI non disponibile: {e}\n"),
         Ok(w) => {
-            for class in [GAMEZONE, OTHER] {
+            for class in [GAMEZONE, OTHER, FAN] {
                 s += &format!("{class}: {}\n", if w.instance(class).is_some() { "presente" } else { "assente o non accessibile" });
             }
         }
@@ -150,6 +206,10 @@ pub fn report() -> String {
         Some(l) => {
             s += &format!("Limite ricarica: {:?}\nVentola al massimo: {:?}\n", l.charge_limit(), l.full_fan());
             s += &format!("Modalità: {:?}\nTemperatura CPU: {:?}\nVentola rpm: {:?}\n", l.mode(), l.cpu_temp(), l.fan_rpm());
+            s += &match l.fan_table() {
+                Some((speeds, temps)) => format!("Curva ventola: {speeds:?} %\nSoglie: {temps:?} °C\n"),
+                None => "Curva ventola: non leggibile\n".into(),
+            };
             for (i, (name, _)) in LIMITS.iter().enumerate() {
                 let r = l.ranges[i].map(|r| (r.min, r.max, r.step));
                 s += &format!("{name}: {:?} W, intervallo {r:?}\n", l.limit(i));
@@ -157,4 +217,16 @@ pub fn report() -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fan_curve_layout() {
+        let b = curve_bytes(&SAFE_CURVE);
+        assert_eq!(&b[..10], &[1, 0, 0, 0, 0, 0, 44, 0, 48, 0]);
+        assert_eq!(&b[24..28], &[100, 0, 0, 0]);
+    }
 }

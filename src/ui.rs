@@ -44,6 +44,7 @@ pub enum Id {
     PadSleep,
     ChargeLimit,
     FullFan,
+    FanReset,
     Library,
     Covers,
     LightVivid,
