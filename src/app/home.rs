@@ -5,7 +5,7 @@ pub(super) const QUICK: [(&str, &str, bool); 11] = [
     ("lib", "Libreria giochi", true),
     ("stats", "Valori in tempo reale", true),
     ("keys", "Tasti rapidi", true),
-    ("gyros", "Mouse dai giroscopi", true),
+    ("gyros", "Giroscopi", true),
     ("rec", "Registrazione", true),
     ("mode", "Modalità energetica", true),
     ("bri", "Luminosità", true),
@@ -195,10 +195,10 @@ impl App {
             }
             "gyros" => {
                 // uno per sensore: si possono accendere da soli, in coppia o tutti
-                let tiles = ["Mouse SX", "Mouse DX", "Mouse tablet"]
+                let tiles = ["Gyro SX", "Gyro DX", "Gyro tablet"]
                     .into_iter()
                     .enumerate()
-                    .map(|(n, name)| (Id::GyroQuick(n), ic::CURSOR, name, gyro::load(&self.settings, n).on))
+                    .map(|(n, name)| (Id::GyroQuick(n), ic::CURSOR, name, gyro::enabled(&self.settings, n)))
                     .collect();
                 out.push(Item::new(Id::None, Kind::Tiles(tiles), ""));
             }

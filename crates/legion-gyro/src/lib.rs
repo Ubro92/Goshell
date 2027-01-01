@@ -24,13 +24,15 @@ pub struct Config {
     pub invert_y: bool,
     /// Scambia gli assi: il pannello nasce verticale e non tutti i driver lo compensano.
     pub swap: bool,
+    /// Una levetta del firmware usa i sensori: non vanno spenti.
+    pub stick: bool,
 }
 
 const TABLET: usize = 2;
 
 impl Config {
     fn pack(self) -> u32 {
-        self.on as u32 | (self.swap as u32) << 1 | (self.invert_x as u32) << 2 | (self.invert_y as u32) << 3 | (self.hold as u32) << 4 | self.sensitivity << 8
+        self.on as u32 | (self.swap as u32) << 1 | (self.invert_x as u32) << 2 | (self.invert_y as u32) << 3 | (self.hold as u32) << 4 | self.sensitivity << 8 | (self.stick as u32) << 16
     }
     fn unpack(v: u32) -> Config {
         Config {
@@ -40,6 +42,7 @@ impl Config {
             invert_y: v & 8 != 0,
             hold: (v >> 4 & 7) as usize,
             sensitivity: v >> 8 & 0xff,
+            stick: v & 1 << 16 != 0,
         }
     }
 }
@@ -180,7 +183,7 @@ struct Pad {
 
 impl Pad {
     /// Accende i sensori e il loro invio al PC; spento il mouse, li spegne.
-    fn prepare(&mut self, side: usize, on: bool) {
+    fn prepare(&mut self, side: usize, on: bool, stick: bool) {
         if self.ready == on || self.retry.is_some_and(|t| Instant::now() < t) {
             return;
         }
@@ -193,7 +196,7 @@ impl Pad {
         } else {
             let sent = l.set_imu_report(side, false);
             // se una levetta li usa, i sensori restano accesi
-            if l.gyro(side).is_some_and(|g| g.target == 0) {
+            if !stick {
                 l.set_imu(side, false);
             }
             sent
@@ -218,7 +221,7 @@ impl Pads {
         let dt = self.last.replace(now).map_or(0.0, |t| now.duration_since(t).as_secs_f32()).min(0.05);
         for (side, pad) in self.pads.iter_mut().enumerate() {
             let c = current(side);
-            pad.prepare(side, c.on);
+            pad.prepare(side, c.on, c.stick);
             if !c.on {
                 continue;
             }
@@ -261,7 +264,7 @@ pub fn report() -> String {
 mod tests {
     use super::*;
 
-    const C: Config = Config { on: true, hold: 3, sensitivity: 50, invert_x: false, invert_y: true, swap: false };
+    const C: Config = Config { on: true, hold: 3, sensitivity: 50, invert_x: false, invert_y: true, swap: false, stick: true };
 
     #[test]
     fn config_round_trip() {

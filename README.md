@@ -75,6 +75,11 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 - Cursori: tocco diretto e trascinamento fluido; le frecce muovono di 1 (più svelte tenendo premuto).
 - Home: Wi-Fi e Bluetooth separati; sezione Registrazione (avvia/ferma, ultimi 30 s, cattura, cartella video) tramite Game Bar.
 
+## Novità 0.18
+
+- Giroscopio: per ogni sensore si sceglie il comportamento (pad: mouse, levetta sinistra o destra; tablet: mouse). L'interruttore in Home accende e spegne quello scelto.
+- Le regolazioni si vedono e si preparano anche a giroscopio spento.
+
 ## Novità 0.17
 
 - Home: un interruttore per ogni giroscopio (sinistro, destro, tablet), da accendere da soli, in coppia o tutti.

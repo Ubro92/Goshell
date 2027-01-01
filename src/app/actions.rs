@@ -22,11 +22,7 @@ impl App {
             }
             Id::Volume => sys::set_volume(v),
             Id::LightBri => self.set_light(|c| c.brightness = v),
-            Id::GyroSens => {
-                if !self.soft_value("_sens", v.max(1)) {
-                    self.set_gyro(|g| g.sensitivity = v.max(1), |l, side, g| l.set_gyro_sensitivity(side, g.sensitivity));
-                }
-            }
+            Id::GyroSens => self.change_gyro(self.gyro_side, "_sens", v.max(1)),
             Id::LightSpeed => self.set_light(|c| c.speed = v),
             Id::PadSleep => {
                 if self.controls.sleep != Some(v) {
@@ -47,10 +43,6 @@ impl App {
             Id::Mic => sys::set_muted(true, !sys::muted(true).unwrap_or(false)),
             Id::Res => self.set_sub(Sub::Res),
             Id::SizeOn(i) => self.toggle_size(i),
-            Id::GyroRetry => {
-                self.lights = None;
-                self.open_lights();
-            }
             Id::Hz => self.set_sub(Sub::Hz),
             Id::PickRes(w, h) => self.pick_mode(Some((w, h)), None),
             Id::PickHz(hz) => self.pick_mode(None, Some(hz)),
@@ -90,14 +82,8 @@ impl App {
                 }
                 self.settings.set("tiles", joined(&q, &TILES));
             }
-            Id::GyroQuick(n) => self.toggle_gyro_mouse(n),
-            Id::GyroOn => {
-                let mode = match self.gyro_mode() {
-                    Some(_) => None,
-                    None => Some(self.saved_gyro_mode()),
-                };
-                self.set_gyro_mode(mode);
-            }
+            Id::GyroQuick(n) => self.toggle_gyro(n),
+            Id::GyroOn => self.toggle_gyro(self.gyro_side),
             Id::DisplaySettings => {
                 sys::open("ms-settings:display");
                 self.effects.push(Effect::Hide);
@@ -198,21 +184,14 @@ impl App {
             Id::OptiProxy => {}
             Id::SleepSet => self.set_slider(Id::PadSleep, 15),
             Id::LightVivid => self.set_light(|c| c.vivid = !c.vivid),
-            Id::GyroInvertX => {
-                let v = !gyro::load(&self.settings, self.gyro_side).invert_x;
-                if !self.soft_value("_x", v as u8) {
-                    self.set_gyro(|g| g.invert_x = !g.invert_x, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
-                }
-            }
-            Id::GyroInvertY => {
-                let v = !gyro::load(&self.settings, self.gyro_side).invert_y;
-                if !self.soft_value("_y", v as u8) {
-                    self.set_gyro(|g| g.invert_y = !g.invert_y, |l, side, g| l.set_gyro_invert(side, g.invert_x, g.invert_y));
-                }
-            }
-            Id::GyroSwap => {
-                let v = !gyro::load(&self.settings, self.gyro_side).swap;
-                self.settings.set("tablet_gyro_swap", v as u8);
+            Id::GyroInvertX | Id::GyroInvertY | Id::GyroSwap => {
+                let c = gyro::load(&self.settings, self.gyro_side);
+                let (suffix, now) = match id {
+                    Id::GyroInvertX => ("_x", c.invert_x),
+                    Id::GyroInvertY => ("_y", c.invert_y),
+                    _ => ("_swap", c.swap),
+                };
+                self.change_gyro(self.gyro_side, suffix, !now as u8);
             }
             Id::GyroSide => self.pick_segment(id, (self.gyro_side + 1) % GYRO_SOURCES.len()),
             Id::GyroTarget | Id::GyroHold | Id::GyroSens => {}
@@ -397,14 +376,9 @@ impl App {
             Id::GyroSide => {
                 self.gyro_side = i;
                 self.settings.set("gyro_side", i);
-                self.read_gyro();
             }
-            Id::GyroTarget => self.set_gyro_mode(Some(i)),
-            Id::GyroHold => {
-                if !self.soft_value("_hold", i) {
-                    self.set_gyro(|g| g.hold = i, |l, side, g| l.set_gyro_hold(side, g.hold));
-                }
-            }
+            Id::GyroTarget => self.change_gyro(self.gyro_side, "_out", i),
+            Id::GyroHold => self.change_gyro(self.gyro_side, "_hold", i),
             Id::MapPage => self.map_page = i,
             Id::Background => {
                 self.settings.set("bg", i);

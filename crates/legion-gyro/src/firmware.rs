@@ -12,6 +12,28 @@ pub const GYRO_TRIGGER: u8 = 0x05;
 /// Quando il giroscopio agisce: (nome, codice del tasto; 0 = sempre).
 pub const GYRO_HOLD: [(&str, u8); 5] = [("Sempre", 0x00), ("LT", 0x17), ("RT", 0x19), ("LB", 0x16), ("RB", 0x18)];
 
+/// Come si comporta il giroscopio di un controller.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Output {
+    /// Puntatore, mosso dal PC con i dati dei sensori.
+    Mouse,
+    /// Levette emulate dal firmware.
+    LeftStick,
+    RightStick,
+}
+
+impl Output {
+    pub const ALL: [Output; 3] = [Output::Mouse, Output::LeftStick, Output::RightStick];
+    /// Uscita da chiedere al firmware; il mouse non passa da lì.
+    fn target(self) -> usize {
+        match self {
+            Output::Mouse => 0,
+            Output::LeftStick => 2,
+            Output::RightStick => 3,
+        }
+    }
+}
+
 /// Stato del giroscopio di un controller, letto dal firmware.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Gyro {
@@ -34,6 +56,21 @@ fn gyro_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 12] {
         (m[9], m[10]) = (x as u8 + 1, y as u8 + 1);
     }
     m
+}
+
+/// Programma nel firmware la levetta scelta, con tasto, sensibilità e assi; `None` o il
+/// mouse la liberano. Falso se il controller non ha confermato.
+pub fn set_stick(c: &Controller, side: usize, stick: Option<(Output, &crate::Config)>) -> bool {
+    match stick.filter(|s| s.0 != Output::Mouse) {
+        Some((out, cfg)) => {
+            c.set_imu(side, true)
+                && c.set_gyro_target(side, out.target())
+                && c.set_gyro_hold(side, cfg.hold)
+                && c.set_gyro_sensitivity(side, cfg.sensitivity)
+                && c.set_gyro_invert(side, cfg.invert_x, cfg.invert_y)
+        }
+        None => c.set_gyro_target(side, 0),
+    }
 }
 
 /// I comandi del giroscopio di un controller aperto. `side`: 0 sinistro, 1 destro.

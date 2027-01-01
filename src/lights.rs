@@ -3,7 +3,7 @@
 use crate::settings::Settings;
 use legion_controller::{hid, hid::Dev, SIDES, USAGE_PAGE};
 pub use legion_controller::{Controller as Lights, Controls, VIBRATION};
-pub use legion_gyro::{Firmware, Gyro, GYRO_HOLD};
+pub use legion_gyro::{Firmware, GYRO_HOLD};
 use legion_gyro::{GET_GYRO, GYRO_MAP, GYRO_MOUSE_MAP, GYRO_OUTPUT, GYRO_TRIGGER};
 pub use legion_mapping::{Remap, BACK, REMAP};
 pub use legion_rgb::*;

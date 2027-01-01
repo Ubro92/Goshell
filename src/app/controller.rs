@@ -65,9 +65,6 @@ impl App {
     pub(super) fn open_lights(&mut self) {
         // una risposta persa all'apertura non deve restare valida fino alla chiusura
         if self.lights.as_ref().is_some_and(|l| l.confirmed) {
-            if self.gyro.is_none() {
-                self.read_gyro();
-            }
             return;
         }
         self.lights = Lights::open();
@@ -77,7 +74,6 @@ impl App {
             self.controls.vibration = self.settings.get("vibration").and_then(|v| v.parse().ok()).filter(|&v| v < 4);
             self.controls.touchpad = self.settings.get("touchpad").map(|v| v == "1");
         }
-        self.read_gyro();
         self.light = lights::load(&self.settings);
         // finché non si tocca nulla, si mostra quello che c'è sul controller
         if !lights::managed(&self.settings) {

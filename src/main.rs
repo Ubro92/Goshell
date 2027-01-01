@@ -588,7 +588,7 @@ fn main() {
         }
         add_tray(main);
         apply_fan();
-        with_app(|a| gyro::apply(&a.settings));
+        with_app(|a| gyro::restore(&a.settings));
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
         SetTimer(main, TIMER_PAD, 100, None);

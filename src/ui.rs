@@ -58,7 +58,6 @@ pub enum Id {
     GyroInvertX,
     GyroInvertY,
     GyroSwap,
-    GyroRetry,
     ResQuick,
     SizeOn(usize),
     SleepSet,

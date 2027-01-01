@@ -17,7 +17,7 @@ use crate::library::{self, data::Data, scan::Game};
 use crate::optiscaler;
 use crate::keys;
 use crate::lenovo::{self, Lenovo};
-use crate::lights::{self, Firmware, Lights, Remap, Rgb};
+use crate::lights::{self, Lights, Remap, Rgb};
 use crate::settings::Settings;
 use crate::sys;
 use crate::ui::{self, Id, Item, Kind, Layout, Part};
@@ -123,7 +123,6 @@ pub struct App {
     pub light: lights::Config,
     pub controls: lights::Controls,
     /// Giroscopio del controller scelto (0 sinistro, 1 destro), se risponde.
-    gyro: Option<lights::Gyro>,
     gyro_side: usize,
     /// Colore puntato nella scelta di "I miei".
     mine_cursor: usize,
@@ -164,7 +163,6 @@ impl App {
             lights: None,
             light: Default::default(),
             controls: Default::default(),
-            gyro: None,
             gyro_side,
             mine_cursor: 0,
             opti_games: vec![],
