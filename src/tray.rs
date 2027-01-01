@@ -1,26 +1,54 @@
 //! Icona nell'area di notifica, avvisi e menu.
 use super::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
 // ---------- icona nell'area di notifica ----------
-pub(super) fn make_icon() -> HICON {
-    const S: i32 = 32;
-    let (r, g, b) = sys::accent(false);
-    let mut color = vec![0u8; (S * S * 4) as usize];
-    for y in 0..S {
-        for x in 0..S {
-            let (dx, dy) = (x as f32 - 15.5, y as f32 - 15.5);
-            let d = (dx * dx + dy * dy).sqrt();
-            // una "G": anello aperto a destra in alto, con la barretta centrale
-            let ring = (8.0..=14.0).contains(&d) && !(dx > 0.0 && dy < 0.0 && dy > -8.0);
-            let bar = dx >= 0.0 && dx <= 13.0 && (0.0..=5.0).contains(&dy);
-            if ring || bar {
-                let i = ((y * S + x) * 4) as usize;
-                color[i..i + 4].copy_from_slice(&[b, g, r, 255]);
-            }
+/// Aspetto dell'icona: (misura, colore, sola G, barra chiara).
+type Look = (usize, (u8, u8, u8), bool, bool);
+
+thread_local! {
+    static SHOWN: Cell<Option<(Look, HICON)>> = const { Cell::new(None) };
+}
+
+fn look(settings: &settings::Settings) -> Look {
+    let light = sys::reg_dword(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme") == Some(1);
+    let size = tray_art::size(unsafe { GetSystemMetrics(SM_CXSMICON) });
+    (size, lights::tray_color(settings), settings.flag("tray_g", false), light)
+}
+
+fn make_icon((size, color, only_g, light): Look) -> HICON {
+    let pixels = tray_art::draw(size, color, only_g, light);
+    let mask = vec![0u8; size.div_ceil(16) * 2 * size];
+    let s = size as i32;
+    unsafe { CreateIcon(HINSTANCE::default(), s, s, 1, 32, mask.as_ptr(), pixels.as_ptr()).unwrap_or_default() }
+}
+
+/// Icona per le impostazioni attuali; `None` se è già quella mostrata.
+fn new_icon() -> Option<HICON> {
+    let now = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| look(&a.settings))))?;
+    let old = SHOWN.get();
+    if old.is_some_and(|(l, _)| l == now) {
+        return None;
+    }
+    let icon = make_icon(now);
+    SHOWN.set(Some((now, icon)));
+    if let Some((_, h)) = old {
+        unsafe {
+            let _ = DestroyIcon(h);
         }
     }
-    let mask = vec![0u8; (S * S / 8) as usize];
-    unsafe { CreateIcon(HINSTANCE::default(), S, S, 1, 32, mask.as_ptr(), color.as_ptr()).unwrap_or_default() }
+    Some(icon)
+}
+
+/// Residente: ridisegna l'icona solo se qualcosa è cambiato.
+pub(super) fn refresh_tray() {
+    let Some(icon) = new_icon() else { return };
+    let mut d = tray_data(MAIN.get());
+    d.uFlags = NIF_ICON;
+    d.hIcon = icon;
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
 }
 
 pub(super) fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -38,7 +66,8 @@ pub(super) fn add_tray(hwnd: HWND) {
     let mut d = tray_data(hwnd);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
-    d.hIcon = make_icon();
+    // dopo un riavvio di Esplora risorse serve di nuovo, anche se invariata
+    d.hIcon = new_icon().or_else(|| SHOWN.get().map(|s| s.1)).unwrap_or_default();
     copy_to(&mut d.szTip, "Goshell");
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &d);

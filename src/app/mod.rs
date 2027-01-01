@@ -316,6 +316,13 @@ impl App {
                     v.push(Item::header("Aspetto"));
                     v.push(Item::new(Id::Background, Kind::Seg { options: crate::wallpaper::NAMES.to_vec(), sel: Some(crate::wallpaper::mode(&self.settings)) }, "Sfondo di menu e libreria").icon(ic::DESKTOP));
                     v.push(Item::new(Id::Wallpaper, Kind::Button("›".into()), "Immagine di sfondo").desc("Scegli un file jpg o png").icon(ic::EDIT));
+                    let only_g = self.settings.flag("tray_g", false) as usize;
+                    v.push(Item::new(Id::TrayStyle, Kind::Seg { options: vec!["Marchio intero", "Solo G"], sel: Some(only_g) }, "Icona di notifica").icon(ic::GAMES));
+                    let fixed = self.settings.get("tray_color").and_then(|c| c.parse::<usize>().ok());
+                    v.push(Item::new(Id::TrayFollow, Kind::Toggle(fixed.is_none()), "Icona col colore del tema").desc("Quello dei LED, o l'accent di Windows").icon(ic::SYNC));
+                    if let Some(sel) = fixed {
+                        v.push(Item::new(Id::TrayColor, Kind::Swatches { colors: &crate::lights::PALETTE, sel }, "Colore dell'icona").icon(ic::EDIT));
+                    }
                     v.push(Item::header("Libreria"));
                     v.push(Item::new(Id::Covers, Kind::Toggle(self.settings.flag("covers", true)), "Scarica le copertine").desc("Cerca i titoli mancanti sul negozio Steam").icon(ic::SYNC));
                     v.push(Item::header("Windows"));

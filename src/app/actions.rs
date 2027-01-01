@@ -123,6 +123,15 @@ impl App {
             }
             Id::FanEdit => self.set_sub(Sub::Fan),
             Id::Library => self.effects.push(Effect::Library),
+            Id::TrayFollow => {
+                if self.settings.get("tray_color").is_some() {
+                    self.settings.remove("tray_color");
+                } else {
+                    // si parte dal colore scelto per i LED
+                    let now = lights::load(&self.settings).color;
+                    self.settings.set("tray_color", now);
+                }
+            }
             Id::Covers => {
                 let v = !self.settings.flag("covers", true);
                 self.settings.set("covers", v as u8);
@@ -146,7 +155,7 @@ impl App {
                 self.save_quick(&q);
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::FanProfile | Id::FanPoint(_) | Id::Brightness | Id::Volume | Id::ResQuick | Id::None => {}
-            Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
+            Id::TrayStyle | Id::TrayColor | Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
             Id::OptiGame => {
                 self.set_sub(Sub::OptiGame);
                 self.focus = self.opti_game;
@@ -361,6 +370,8 @@ impl App {
                 }
             }
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::TrayStyle => self.settings.set("tray_g", (i == 1) as u8),
+            Id::TrayColor => self.settings.set("tray_color", i),
             Id::FanProfile => {
                 let key = lenovo::PROFILES.get(i).map_or("mine", |p| p.0);
                 // «Mia» senza punti salvati parte dalla curva in uso

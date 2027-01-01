@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.0
+
+- Nuova icona del programma: il marchio GoShell in cobalto e viola, senza sfondo.
+- Nuova icona di notifica: marchio intero o sola G (Sistema → Aspetto).
+- Il colore dell'icona di notifica segue il tema (colore dei LED, o accent di Windows) oppure si fissa dalla tavolozza. Si aggiorna solo quando qualcosa cambia.
+
 ## 0.18.0
 
 - Giroscopio: per ogni sensore si sceglie il comportamento (pad: mouse, levetta sinistra o destra; tablet: mouse). L'interruttore in Home accende e spegne quello scelto.

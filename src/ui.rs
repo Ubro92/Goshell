@@ -100,6 +100,9 @@ pub enum Id {
     GyroOn,
     /// Riga della personalizzazione dei tasti rapidi.
     Tile(usize),
+    TrayStyle,
+    TrayFollow,
+    TrayColor,
 }
 
 pub enum Kind {

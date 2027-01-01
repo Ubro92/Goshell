@@ -3,6 +3,7 @@
 
 mod drawer;
 mod tray;
+mod tray_art;
 mod background;
 mod lifecycle;
 use drawer::*;
@@ -452,12 +453,17 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         WM_HOTKEY => ui_command(role::TOGGLE_MENU),
         WM_SHOWDRAWER => ui_command(role::SHOW_MENU),
         role::WM_UI_CMD => ui_execute(wp.0),
-        role::WM_RELOAD => with_app(|a| {
+        role::WM_RELOAD => {
+            with_app(|a| {
             a.settings.reload();
             if !role::is_ui() {
                 gyro::apply(&a.settings);
             }
-        }),
+        });
+            if !role::is_ui() {
+                refresh_tray();
+            }
+        }
         role::WM_LIGHTS => {
             with_app(|a| a.settings.reload());
             SetTimer(hwnd, TIMER_LIGHTS, 20, None);
@@ -497,7 +503,12 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if follows == Some(true) && !role::is_ui() {
                 SetTimer(hwnd, TIMER_LIGHTS, 1000, None);
             }
+            if !role::is_ui() {
+                refresh_tray();
+            }
         }
+        // barra chiara o scura
+        WM_SETTINGCHANGE if !role::is_ui() => refresh_tray(),
         WM_POWERBROADCAST if wp.0 == PBT_APMRESUMEAUTOMATIC as usize && !role::is_ui() => {
             SetTimer(hwnd, TIMER_LIGHTS, 3000, None);
         }

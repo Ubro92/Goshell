@@ -19,6 +19,20 @@ pub fn save(c: &Config, s: &mut Settings) {
     s.set("light", c.text());
 }
 
+/// Colore dell'icona di notifica: quello scelto, oppure quello del tema
+/// (i LED a tinta fissa, altrimenti l'accento di Windows).
+pub fn tray_color(s: &Settings) -> (u8, u8, u8) {
+    if let Some(c) = s.get("tray_color").and_then(|v| v.parse::<usize>().ok()).and_then(|i| PALETTE.get(i)) {
+        return *c;
+    }
+    let c = load(s);
+    if managed(s) && c.on && c.effect < 2 {
+        c.rgb()
+    } else {
+        crate::sys::accent(false)
+    }
+}
+
 /// Sezione della diagnostica: collezioni HID Lenovo ed esito della prova (sola lettura).
 pub fn report() -> String {
     let mut s = String::from("\r\n== HID Lenovo ==\r\n");
