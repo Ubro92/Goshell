@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.20.0
+
+- Home: il giroscopio è un unico tasto doppio nella griglia rapida, con la Legion Go divisa in tre zone (sinistro, tablet, destro) da toccare.
+- Home: «Registra», «Ultimi 30 s», «Cattura di gioco» e «Cartella video» sono tasti rapidi come gli altri, da riordinare o nascondere. Di serie compaiono i primi due.
+
 ## 0.19.0
 
 - Nuova icona del programma: il marchio GoShell in cobalto e viola, senza sfondo.

@@ -1,12 +1,10 @@
 //! Home: voci, tasti rapidi, risoluzioni e loro ordine.
 use super::*;
 
-pub(super) const QUICK: [(&str, &str, bool); 11] = [
+pub(super) const QUICK: [(&str, &str, bool); 9] = [
     ("lib", "Libreria giochi", true),
     ("stats", "Valori in tempo reale", true),
     ("keys", "Tasti rapidi", true),
-    ("gyros", "Giroscopi", true),
-    ("rec", "Registrazione", true),
     ("mode", "Modalità energetica", true),
     ("bri", "Luminosità", true),
     ("vol", "Volume", true),
@@ -16,11 +14,16 @@ pub(super) const QUICK: [(&str, &str, bool); 11] = [
 ];
 
 /// Tasti rapidi della Home: (chiave, nome, presente all'inizio).
-pub(super) const TILES: [(&str, &str, bool); 13] = [
+pub(super) const TILES: [(&str, &str, bool); 18] = [
     ("mute", "Muto", true),
     ("mic", "Microfono", true),
     ("wifi", "Wi-Fi", true),
     ("bt", "Bluetooth", true),
+    ("gyro", "Giroscopio", true),
+    ("rec", "Registra", true),
+    ("rec30", "Ultimi 30 s", true),
+    ("recshot", "Cattura di gioco", false),
+    ("recdir", "Cartella video", false),
     ("keyboard", "Tastiera", true),
     ("shot", "Schermata", true),
     ("clip", "Ritaglio", true),
@@ -54,6 +57,46 @@ pub(super) fn ordered(saved: &str, list: &[(&str, &str, bool)]) -> Vec<(usize, b
 pub(super) fn joined(q: &[(usize, bool)], list: &[(&str, &str, bool)]) -> String {
     q.iter().map(|&(i, on)| format!("{}:{}", list[i].0, on as u8)).collect::<Vec<_>>().join(",")
 }
+
+/// Come `ordered`; in un ordine salvato prima che esistessero, giroscopio e
+/// registrazione si mettono in seconda riga, spenti se lo erano in Home.
+pub(super) fn tile_order(saved: &str, quick: &str) -> Vec<(usize, bool)> {
+    let mut out = ordered(saved, &TILES);
+    if saved.is_empty() {
+        return out;
+    }
+    let mut at = 4;
+    for (key, old) in [("gyro", "gyros:0"), ("rec", "rec:0"), ("rec30", "rec:0")] {
+        if saved.split(',').any(|p| p.split(':').next() == Some(key)) {
+            continue;
+        }
+        let Some(item) = TILES.iter().position(|t| t.0 == key) else { continue };
+        out.retain(|o| o.0 != item);
+        let pos = at.min(out.len());
+        out.insert(pos, (item, !quick.split(',').any(|p| p == old)));
+        at = pos + 1;
+    }
+    out
+}
+
+/// Tasti in righe da quattro caselle. Le tre zone del giroscopio ne occupano due.
+fn rows(groups: Vec<Vec<Tile>>) -> Vec<Vec<Tile>> {
+    let (mut out, mut used): (Vec<Vec<Tile>>, usize) = (vec![], 4);
+    for g in groups {
+        let width = if g.len() > 1 { 2 } else { 1 };
+        if used + width > 4 {
+            out.push(vec![]);
+            used = 0;
+        }
+        used += width;
+        if let Some(row) = out.last_mut() {
+            row.extend(g);
+        }
+    }
+    out
+}
+
+pub(super) type Tile = (Id, ui::Icon, &'static str, bool);
 
 /// Risoluzioni proposte come tasti: (larghezza, altezza, etichetta, scelta all'inizio).
 pub(super) const SIZES: [(u32, u32, &str, bool); 7] = [
@@ -97,15 +140,6 @@ impl App {
             out.retain(|o| o.0 != 0);
             out.insert(0, (0, true));
         }
-        // le voci arrivate dopo compaiono sotto i tasti rapidi e non in fondo
-        for new in ["rec", "gyros"] {
-            if !saved.is_empty() && !saved.split(',').any(|p| p.split(':').next() == Some(new)) {
-                let item = QUICK.iter().position(|q| q.0 == new).unwrap_or(0);
-                out.retain(|o| o.0 != item);
-                let at = out.iter().position(|o| QUICK[o.0].0 == "keys").map_or(out.len(), |p| p + 1);
-                out.insert(at, (item, true));
-            }
-        }
         out
     }
 
@@ -114,7 +148,7 @@ impl App {
     }
 
     pub(super) fn tiles(&self) -> Vec<(usize, bool)> {
-        ordered(self.settings.get("tiles").unwrap_or(""), &TILES)
+        tile_order(self.settings.get("tiles").unwrap_or(""), self.settings.get("quick").unwrap_or(""))
     }
 
     pub(super) fn tile(&self, key: &str) -> Option<(Id, ui::Icon, &'static str, bool)> {
@@ -128,6 +162,10 @@ impl App {
                 let m = sys::muted(true)?;
                 (Id::Mic, if m { ic::MIC_OFF } else { ic::MIC }, "Microfono", !m)
             }
+            "rec" => (Id::Record, ic::RECORD, "Registra", false),
+            "rec30" => (Id::RecordLast, ic::HISTORY, "Ultimi 30 s", false),
+            "recshot" => (Id::RecordShot, ic::CAMERA, "Cattura", false),
+            "recdir" => (Id::RecordFolder, ic::FOLDER, "Video", false),
             "keyboard" => (Id::Keyboard, ic::KEYBOARD, "Tastiera", false),
             "shot" => (Id::Screenshot, ic::CAMERA, "Schermata", false),
             "clip" => (Id::Clip, ic::CUT, "Ritaglio", false),
@@ -188,35 +226,19 @@ impl App {
                 }
             }
             "keys" => {
-                let tiles: Vec<_> = self.tiles().into_iter().filter(|t| t.1).filter_map(|t| self.tile(TILES[t.0].0)).collect();
-                for row in tiles.chunks(4) {
-                    out.push(Item::new(Id::None, Kind::Tiles(row.to_vec()), ""));
+                let mut groups = vec![];
+                for (i, _) in self.tiles().into_iter().filter(|t| t.1) {
+                    match TILES[i].0 {
+                        // un tasto solo, diviso fra i tre sensori
+                        "gyro" => groups.push(
+                            // nell'ordine del disegno: sinistro, tablet, destro
+                            [0, 2, 1].map(|n| (Id::GyroQuick(n), ic::CURSOR, "Giroscopio", gyro::enabled(&self.settings, n))).to_vec(),
+                        ),
+                        key => groups.extend(self.tile(key).map(|t| vec![t])),
+                    }
                 }
-            }
-            "gyros" => {
-                // uno per sensore: si possono accendere da soli, in coppia o tutti
-                let tiles = ["Gyro SX", "Gyro DX", "Gyro tablet"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(n, name)| (Id::GyroQuick(n), ic::CURSOR, name, gyro::enabled(&self.settings, n)))
-                    .collect();
-                out.push(Item::new(Id::None, Kind::Tiles(tiles), ""));
-            }
-            "rec" => {
-                out.push(Item::header("Registrazione"));
-                if sys::gamebar_disabled() {
-                    out.push(Item::info("Game Bar disattivata", "Riattivala dalla scheda Sistema per registrare"));
-                } else {
-                    out.push(Item::new(
-                        Id::None,
-                        Kind::Tiles(vec![
-                            (Id::Record, ic::RECORD, "Avvia/ferma", false),
-                            (Id::RecordLast, ic::HISTORY, "Ultimi 30 s", false),
-                            (Id::RecordShot, ic::CAMERA, "Cattura", false),
-                            (Id::RecordFolder, ic::FOLDER, "Video", false),
-                        ]),
-                        "",
-                    ));
+                for row in rows(groups) {
+                    out.push(Item::new(Id::None, Kind::Tiles(row), ""));
                 }
             }
             "res" => {
@@ -243,5 +265,26 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gyro_takes_two_cells_and_is_never_split() {
+        let one = |n: usize| vec![(Id::Tile(n), crate::icons::CURSOR, "x", false)];
+        let gyro: Vec<Tile> = (0..3).map(|n| (Id::GyroQuick(n), crate::icons::CURSOR, "g", false)).collect();
+        let r = rows(vec![one(0), one(1), one(2), gyro, one(3), one(4), one(5)]);
+        assert_eq!(r.iter().map(Vec::len).collect::<Vec<_>>(), [3, 5, 1]);
+    }
+
+    #[test]
+    fn old_saved_orders_get_the_new_tiles_in_the_second_row() {
+        let saved = "mute:1,mic:1,wifi:1,bt:1,keyboard:1";
+        let keys = |q: &str| tile_order(saved, q).iter().take(7).map(|&(i, on)| (TILES[i].0, on)).collect::<Vec<_>>();
+        assert_eq!(&keys("")[4..], [("gyro", true), ("rec", true), ("rec30", true)]);
+        assert_eq!(&keys("gyros:1,rec:0")[4..], [("gyro", true), ("rec", false), ("rec30", false)]);
     }
 }

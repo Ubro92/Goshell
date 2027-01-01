@@ -58,6 +58,9 @@ impl App {
             Id::Desktop => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VIRTUAL_KEY(b'D' as u16)])),
             Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
             Id::Clip => self.chord(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)]),
+            Id::Record | Id::RecordLast | Id::RecordShot if sys::gamebar_disabled() => {
+                self.say("Game Bar disattivata: riattivala dalla scheda Sistema")
+            }
             Id::Record => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'R' as u16)]),
             Id::Wifi => radio::toggle(radio::WIFI),
             Id::Bluetooth => radio::toggle(radio::BLUETOOTH),

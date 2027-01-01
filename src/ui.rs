@@ -337,8 +337,30 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::
             }
             Kind::Tiles(tiles) => {
                 let cw = (w - 18.0) / 4.0;
-                for (i, (_, icon, name, on)) in tiles.iter().enumerate() {
-                    let c = Rect::new(x + i as f32 * (cw + 6.0), r.y, cw, h);
+                let mut col = 0;
+                for (i, (id, icon, name, on)) in tiles.iter().enumerate() {
+                    if let Id::GyroQuick(n) = *id {
+                        let d = Rect::new(x + col as f32 * (cw + 6.0), r.y, 2.0 * cw + 6.0, h);
+                        // sensori: 0 sinistro, 1 destro, gyro::TABLET in mezzo
+                        if n == 0 {
+                            cv.fill(d, 6.0, t.card);
+                            let lit = [0, 1, 2].map(|z| tiles.get(i + z).is_some_and(|t| t.3));
+                            gyro_art(cv, t, d, lit, name);
+                        }
+                        // zone del disegno largo 212: sinistro, tablet, destro
+                        let (from, width) = [(0.0, 68.0), (68.0, 76.0), (144.0, 68.0)][[0, 2, 1][n.min(2)]];
+                        let c = Rect::new(d.x + from * d.w / 212.0, d.y, width * d.w / 212.0, h);
+                        if v.focus == first + i {
+                            cv.stroke(c, 6.0, t.tx, 2.0);
+                        }
+                        hit(&mut out, c, first + i, Part::Body);
+                        if n == 1 {
+                            col += 2;
+                        }
+                        continue;
+                    }
+                    let c = Rect::new(x + col as f32 * (cw + 6.0), r.y, cw, h);
+                    col += 1;
                     let ink = if *on { t.on } else { t.tx };
                     cv.fill(c, 6.0, if *on { t.ac } else { t.card });
                     cv.icon(icon, c.x + cw / 2.0 - 10.0, c.y + 13.0, 20.0, ink);
@@ -533,6 +555,49 @@ fn console(cv: &mut Canvas, t: &Theme, r: Rect, battery: Option<(u32, bool)>, le
     for (x, text) in [(6.0, pct(left)), (78.7, mid), (152.0, pct(right))] {
         cv.text(&text, Rect::new(ox + x * K - 35.0, oy + 75.0 * K, 70.0, 18.0), 13.0, true, Align::Center, t.tx);
     }
+}
+
+// Tasto del giroscopio: stessi controller di `console`, vista 212x68.
+const TILE_DPAD: &str = "M13 27h3.6v3.6h3.6v3.8h-3.6v3.6h-3.6v-3.6h-3.6v-3.8h3.6z";
+
+/// Legion Go divisa in tre: il sensore acceso è pieno, gli altri a contorno.
+fn gyro_art(cv: &mut Canvas, t: &Theme, r: Rect, on: [bool; 3], label: &str) {
+    let u = r.w / 212.0;
+    let k = 0.59 * u;
+    let oy = r.y + 8.0 * u;
+    let q = |x: f32, y: f32, w: f32, h: f32| Rect::new(r.x + x * u, oy + (y - 8.0) * u, w * u, h * u);
+    let off = Color(t.tx.0, t.tx.1, t.tx.2, 120);
+    let ink = |lit: bool| if lit { t.on } else { off };
+    for (path, ox, lit) in [(L_PAD, 49.5, on[0]), (R_PAD, 69.5, on[2])] {
+        let x = r.x + ox * u;
+        cv.path(path, x, oy, k, if lit { t.ac } else { off }, if lit { None } else { Some(1.4) });
+        let at = |px: f32, py: f32| (x + px * k, oy + py * k);
+        let d = ink(lit);
+        if path == L_PAD {
+            let (sx, sy) = at(9.0, 15.0);
+            cv.ring(sx, sy, 4.5 * k, d, 1.4);
+            cv.path(TILE_DPAD, x, oy, k, d, None);
+            let (bx, by) = at(14.0, 49.0);
+            cv.disc(bx, by, 2.4 * k, d);
+        } else {
+            for (px, py) in [(146.0, 10.0), (141.0, 15.0), (151.0, 15.0), (146.0, 20.0)] {
+                let (dx, dy) = at(px, py);
+                cv.disc(dx, dy, 2.4 * k, d);
+            }
+            let (sx, sy) = at(143.0, 33.0);
+            cv.ring(sx, sy, 4.5 * k, d, 1.4);
+            let (px, py) = at(138.0, 44.0);
+            cv.stroke(Rect::new(px, py, 14.0 * k, 13.0 * k), 1.5, d, 1.2);
+        }
+    }
+    let body = q(72.0, 8.0, 68.0, 40.0);
+    if on[1] {
+        cv.fill(body, 3.0, t.ac);
+    } else {
+        cv.stroke(body, 3.0, off, 1.4);
+    }
+    cv.stroke(q(76.0, 12.0, 60.0, 32.0), 1.5, ink(on[1]), 1.0);
+    cv.text(label, Rect::new(r.x, r.y + r.h - 19.0, r.w, 17.0), 12.0, false, Align::Center, t.tx);
 }
 
 const FRONT_L: &str = "M104 3L46 15Q10 24 7 62V262Q10 292 34 302L104 328Z";
