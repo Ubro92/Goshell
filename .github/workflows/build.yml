@@ -66,5 +66,8 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "La release $tag esiste già"
           else
-            gh release create "$tag" out/goshell.exe out/goshell.exe.sha256 --target "$GITHUB_SHA" --title "Goshell $tag" --generate-notes
+            # la descrizione è la sezione della versione in CHANGELOG.md
+            awk -v v="## ${tag#v}" '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md > note.md
+            grep -q '[^[:space:]]' note.md || { echo "::error::In CHANGELOG.md manca la sezione di ${tag#v}"; exit 1; }
+            gh release create "$tag" out/goshell.exe out/goshell.exe.sha256 --target "$GITHUB_SHA" --title "Goshell $tag" --notes-file note.md
           fi
