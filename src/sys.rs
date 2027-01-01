@@ -2,6 +2,7 @@
 use crate::settings::Settings;
 use std::ffi::c_void;
 use windows::core::{w, GUID, HSTRING, PCSTR, PCWSTR};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Foundation::{FILETIME, HWND};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
@@ -15,6 +16,7 @@ use windows::Win32::System::Threading::GetSystemTimes;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{ITaskbarList2, ShellExecuteW, TaskbarList};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, IsWindowVisible, ShowWindowAsync, SW_HIDE, SW_SHOWNA,
     GetForegroundWindow, GetWindowThreadProcessId, IsHungAppWindow, SetForegroundWindow, SetWindowPos, HWND_TOPMOST,
@@ -149,14 +151,6 @@ pub fn accent(light: bool) -> (u8, u8, u8) {
         Some(p) if p.len() >= i + 3 => (p[i], p[i + 1], p[i + 2]),
         _ if light => (0, 95, 184),
         _ => (96, 205, 255),
-    }
-}
-
-/// Il colore principale scelto in Windows, senza le varianti chiara o scura (per i LED).
-pub fn accent_base() -> (u8, u8, u8) {
-    match reg_bytes(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentPalette") {
-        Some(p) if p.len() >= 15 => (p[12], p[13], p[14]),
-        _ => (0, 120, 212),
     }
 }
 
@@ -420,6 +414,15 @@ pub fn taskbar(hidden: bool) {
             }
         }
     }
+}
+
+/// Riquadro, in pixel, del monitor su cui sta la finestra.
+pub fn monitor_rect(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut info);
+    }
+    info.rcMonitor
 }
 
 // ---------- primo piano ----------

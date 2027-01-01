@@ -75,6 +75,21 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 - Cursori: tocco diretto e trascinamento fluido; le frecce muovono di 1 (più svelte tenendo premuto).
 - Home: Wi-Fi e Bluetooth separati; sezione Registrazione (avvia/ferma, ultimi 30 s, cattura, cartella video) tramite Game Bar.
 
+## Novità 0.17
+
+- Home: un interruttore per ogni giroscopio (sinistro, destro, tablet), da accendere da soli, in coppia o tutti.
+- Codice diviso in librerie riutilizzabili (cartella `crates/`):
+
+| Libreria | Contenuto |
+|---|---|
+| `legion-controller` | canale HID, tasti e cariche, vibrazione, touchpad, sospensione |
+| `legion-rgb` | LED degli analogici |
+| `legion-gyro` | giroscopi: firmware e uso come mouse |
+| `legion-mapping` | mappatura dei tasti |
+| `legion-power` | modalità termiche, TDP, ventola, ricarica |
+
+- Pulizia: tolta la vecchia prova del giroscopio e unificato il codice ripetuto.
+
 ## Novità 0.16
 
 - Giroscopio dei pad: se una risposta del controller si perde, Goshell riprova; se non arriva comunque c'è il tasto «Riprova».
@@ -87,7 +102,6 @@ I comandi dei LED seguono quanto documentato dal driver Linux `hid-lenovo-go`, d
 
 ## Novità 0.14
 
-- Impostazioni → «Prova giroscopio dei pad»: verifica quale sequenza accende i sensori (`goshell-gyro.txt`).
 - Protocollo dei controller documentato in `docs/protocollo-controller.md`.
 
 ## Novità 0.13

@@ -16,10 +16,6 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
-    #[cfg(test)]
-    pub fn empty() -> Self {
-        Settings { map: Default::default() }
-    }
     pub fn load() -> Self {
         Settings { map: read().unwrap_or_default() }
     }

@@ -1,15 +1,26 @@
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+windows = "0.58"
+
 [package]
 name = "goshell"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 description = "Menu laterale leggero per handheld Windows"
 repository = "https://github.com/Ubro92/Goshell"
 
 [dependencies]
 serde_json = "1"
+legion-controller = { path = "crates/legion-controller" }
+legion-rgb = { path = "crates/legion-rgb" }
+legion-gyro = { path = "crates/legion-gyro" }
+legion-mapping = { path = "crates/legion-mapping" }
+legion-power = { path = "crates/legion-power" }
 
 [dependencies.windows]
-version = "0.58"
+workspace = true
 features = [
     "Devices_Radios",
     "Devices_Sensors",

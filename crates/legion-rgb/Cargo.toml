@@ -1,0 +1,15 @@
+[package]
+name = "legion-rgb"
+version = "0.1.0"
+edition = "2021"
+description = "LED RGB dei controller Legion Go"
+
+[dependencies]
+legion-controller = { path = "../legion-controller" }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+]

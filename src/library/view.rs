@@ -119,10 +119,7 @@ pub fn register() {
 /// Tutto lo schermo; se la tendina è aperta, lo spazio alla sua sinistra.
 fn placement(drawer: Option<HWND>) -> (i32, i32, i32, i32) {
     unsafe {
-        let mon = MonitorFromWindow(drawer.unwrap_or_else(|| GetForegroundWindow()), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut info);
-        let r = info.rcMonitor;
+        let r = sys::monitor_rect(drawer.unwrap_or_else(|| GetForegroundWindow()));
         let mut right = r.right;
         if let Some(d) = drawer {
             let mut dr = RECT::default();
