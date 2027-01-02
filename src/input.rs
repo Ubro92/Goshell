@@ -3,7 +3,7 @@
 use legion_controller::{hid, input::parse};
 pub use legion_controller::input::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -39,47 +39,98 @@ fn publish(r: Report, main: isize, message: u32) {
     }
 }
 
+/// Senza rapporti validi per tanto così i controller si cercano da capo.
+const LOST: Duration = Duration::from_secs(3);
+
+/// Le collezioni da cui possono arrivare i rapporti.
+fn candidates() -> impl Iterator<Item = hid::Info> {
+    hid::list()
+        .into_iter()
+        .filter(|i| i.usage_page == legion_controller::USAGE_PAGE && (0x6182..=0x61EE).contains(&i.pid) && i.input_len >= 24)
+}
+
+/// Legge; un errore immediato (dispositivo sparito) non deve far girare a vuoto.
+fn next(d: &hid::Dev, ms: u32) -> Option<Vec<u8>> {
+    let start = Instant::now();
+    let r = d.read(ms);
+    if r.is_none() && start.elapsed() < Duration::from_millis(20) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    r
+}
+
 /// Thread in ascolto: legge un rapporto ogni ~15 ms, il resto del tempo dorme.
-/// A ogni cambio dei tasti invia `message` (wparam = tasti, lparam = precedenti).
-pub fn start(main: HWND, message: u32) {
+/// A ogni cambio dei tasti invia `message` (wparam = tasti, lparam = precedenti);
+/// quando i controller tornano dopo essere spariti invia `back`.
+pub fn start(main: HWND, message: u32, back: u32) {
     let main = main.0 as isize;
-    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || loop {
-        let devices: Vec<hid::Dev> = hid::list()
-            .iter()
-            .filter(|i| i.usage_page == legion_controller::USAGE_PAGE && (0x6182..=0x61EE).contains(&i.pid) && i.input_len >= 24)
-            .filter_map(hid::Dev::open)
-            .collect();
-        // la collezione giusta è quella che manda rapporti 0x74
-        let found = devices.into_iter().find(|d| (0..20).any(|_| d.read(100).and_then(|r| parse(&r)).is_some()));
-        if let Some(d) = found {
-            let mut silent = 0;
+    let _ = std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
+        let mut lost = false;
+        loop {
+            let devices: Vec<hid::Dev> = candidates().filter_map(|i| hid::Dev::open(&i)).collect();
+            // la collezione giusta è quella che manda rapporti 0x74
+            let found = devices.into_iter().find(|d| (0..20).any(|_| next(d, 100).and_then(|r| parse(&r)).is_some()));
+            let Some(d) = found else {
+                lost = true;
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            if std::mem::take(&mut lost) {
+                unsafe {
+                    let _ = PostMessageW(HWND(main as *mut _), back, WPARAM(0), LPARAM(0));
+                }
+            }
             let mut pads = legion_gyro::Pads::default();
-            while silent < 5 {
+            // conta l'ultimo rapporto riconosciuto: dopo un distacco il canale
+            // può restare aperto e mandare solo altro
+            let mut last = Instant::now();
+            while last.elapsed() < LOST {
                 // il giroscopio vuole ogni rapporto; altrimenti basta l'ultimo
                 let fast = legion_gyro::pads_active();
                 if !fast {
                     d.flush();
                 }
-                match d.read(1000) {
-                    Some(r) => {
-                        silent = 0;
-                        if let Some(report) = parse(&r) {
-                            TRIGGERS.store(r[22] as u32 | (r[23] as u32) << 8, Ordering::Relaxed);
-                            pads.feed(&r, crate::gyro::held);
-                            publish(report, main, message);
-                        }
-                    }
-                    None => silent += 1,
+                // si scorrono i rapporti di altro tipo fino a quello dei tasti
+                let found = (0..8).find_map(|_| next(&d, 1000).and_then(|r| parse(&r).map(|p| (p, r))));
+                if let Some((report, r)) = found {
+                    last = Instant::now();
+                    TRIGGERS.store(r[22] as u32 | (r[23] as u32) << 8, Ordering::Relaxed);
+                    pads.feed(&r, crate::gyro::held);
+                    publish(report, main, message);
                 }
                 if !fast {
                     std::thread::sleep(Duration::from_millis(15));
                 }
             }
+            lost = true;
             TRIGGERS.store(0, Ordering::Relaxed);
-            // controller sparito: si rilasciano i tasti rimasti premuti
+            // controller spariti: si rilasciano i tasti rimasti premuti
             publish(Report::default(), main, message);
             SEEN.store(false, Ordering::Relaxed);
         }
-        std::thread::sleep(Duration::from_secs(5));
     });
+}
+
+/// Per la diagnostica: che cosa manda ogni collezione in mezzo secondo.
+pub fn report() -> String {
+    let mut s = String::from("\r\n== Rapporti dei controller ==\r\n");
+    for i in candidates() {
+        let Some(d) = hid::Dev::open(&i) else {
+            s += &format!("PID {:04X} usage {:04X}: non si apre\r\n", i.pid, i.usage);
+            continue;
+        };
+        // (primo byte, terzo byte, quanti)
+        let mut kinds: Vec<(u8, u8, u32)> = vec![];
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            let Some(r) = next(&d, 100).filter(|r| r.len() > 2) else { continue };
+            match kinds.iter_mut().find(|k| (k.0, k.1) == (r[0], r[2])) {
+                Some(k) => k.2 += 1,
+                None => kinds.push((r[0], r[2], 1)),
+            }
+        }
+        let list: Vec<String> = kinds.iter().map(|k| format!("{:02X}/{:02X} x{}", k.0, k.1, k.2)).collect();
+        s += &format!("PID {:04X} usage {:04X} in {}: {}\r\n", i.pid, i.usage, i.input_len, if list.is_empty() { "niente".into() } else { list.join(", ") });
+    }
+    s
 }

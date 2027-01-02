@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.0
+- Controller staccati e ricollegati: i comandi tornano senza riavviare Goshell. Il canale viene riaperto se per 3 secondi non arrivano i tasti, e luci e levette del giroscopio vengono rimesse.
+- Overlay, FPS: fotogrammi al secondo e tempo del fotogramma nella riga; nella colonna anche media, massimo, 1% e 0,1% low con grafico. Richiede Goshell come amministratore.
+- Overlay, GPU: temperatura, punto caldo, frequenze, potenza e tensione letti dalla libreria AMD del driver grafico (se il driver li fornisce).
+- La diagnostica riporta anche i rapporti ricevuti dai controller, gli eventi dei fotogrammi e i valori AMD.
+
 ## 0.21.2
 - Giroscopio come levetta: "Levetta S" e "Levetta D" ora muovono la levetta scelta. Prima i valori mandati al controller erano sfalsati: la destra chiedeva il mouse e la sinistra chiedeva la levetta destra.
 

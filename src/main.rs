@@ -60,6 +60,9 @@ const WM_SHOWDRAWER: u32 = WM_APP + 3;
 const WM_FOCUSLOST: u32 = WM_APP + 4;
 const WM_PADKEYS: u32 = WM_APP + 5;
 const WM_OPTI: u32 = WM_APP + 6;
+/// I controller sono tornati dopo essere spariti.
+const WM_PADBACK: u32 = WM_APP + 7;
+const TIMER_BACK: usize = 10;
 const TIMER_ANIM: usize = 5;
 const TIMER_IDLE: usize = 7;
 /// Chiusa da tanto, l'interfaccia esce e libera la memoria.
@@ -438,6 +441,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
             }
+            TIMER_BACK => {
+                let _ = KillTimer(hwnd, TIMER_BACK);
+                with_app(|a| a.controllers_back());
+                // luci e levette del giroscopio le rimette il residente
+                if !role::is_ui() {
+                    apply_lights();
+                    with_app(|a| gyro::restore(&a.settings));
+                }
+            }
             TIMER_TICK => {
                 sync_taskbar();
                 with_app(|a| a.tick())
@@ -514,6 +526,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_OPTI => opti_result(*Box::from_raw(lp.0 as *mut Result<String, String>)),
         WM_PADKEYS => pad_keys(lp.0 as u32, wp.0 as u32),
+        // appena riaccesi non rispondono subito
+        WM_PADBACK => {
+            SetTimer(hwnd, TIMER_BACK, 2000, None);
+        }
         WM_FOCUSLOST => focus_lost(),
         shelf::WM_GAMES => shelf::games_found(lp.0),
         shelf::WM_COVERS => shelf::covers_arrived(),
@@ -581,7 +597,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
             if let Ok(e) = std::env::current_exe() {
-                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report() + &record::report() + &keyboard::report() + &overlay::report());
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report() + &record::report() + &keyboard::report() + &overlay::report() + &input::report());
             }
             return;
         }
@@ -642,7 +658,7 @@ fn main() {
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_LIGHTS, 3000, None);
         SetTimer(main, TIMER_OVERLAY, 1500, None);
-        input::start(main, WM_PADKEYS);
+        input::start(main, WM_PADKEYS, WM_PADBACK);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
         if has("--library") {
             ui_command(role::TOGGLE_LIBRARY);
@@ -703,7 +719,7 @@ fn run_ui(what: &str) {
         }
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_IDLE, IDLE_MS, None);
-        input::start(main, WM_PADKEYS);
+        input::start(main, WM_PADKEYS, WM_PADBACK);
         if what == "library" {
             open_library();
         } else {

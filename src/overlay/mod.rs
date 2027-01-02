@@ -61,8 +61,40 @@ pub fn close() {
 pub fn report() -> String {
     let mut sampler = legion_overlay::Sampler::default();
     sampler.sample();
-    std::thread::sleep(Duration::from_secs(1));
-    format!("\n[Overlay]\n{:#?}\n", sampler.sample())
+    let session = legion_fps::Session::start("GoshellFPSDiag");
+    std::thread::sleep(Duration::from_secs(2));
+    let fps = match &session {
+        Ok(s) => {
+            let _ = s.stats();
+            std::thread::sleep(Duration::from_millis(200));
+            format!("sessione aperta, {} eventi Present in 2 s", s.seen())
+        }
+        Err(e) => format!("sessione rifiutata, errore {e}"),
+    };
+    let gpu = legion_adlx::Gpu::open().map(|g| g.read());
+    format!("\n[Overlay]\n{:#?}\nFPS: {fps}\nADLX: {gpu:?}\n", sampler.sample())
+}
+
+/// Il processo che disegna in primo piano; `None` se è una finestra di Goshell.
+fn front() -> Option<u32> {
+    unsafe {
+        let mut window = GetForegroundWindow();
+        let mut name = [0u16; 64];
+        let n = GetClassNameW(window, &mut name).max(0) as usize;
+        let class = String::from_utf16_lossy(&name[..n]);
+        if class.starts_with("Goshell") {
+            return None;
+        }
+        // le app dello Store stanno dentro una finestra di un altro processo
+        if class == "ApplicationFrameWindow" {
+            if let Ok(inner) = FindWindowExW(window, None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null()) {
+                window = inner;
+            }
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
 }
 
 // ---------- il processo dell'overlay ----------
@@ -71,6 +103,8 @@ struct Overlay {
     settings: Settings,
     sampler: legion_overlay::Sampler,
     lenovo: Option<Lenovo>,
+    frames: Option<legion_fps::Session>,
+    gpu: Option<legion_adlx::Gpu>,
     data: Data,
     ticks: u32,
     /// (bersaglio, scala con cui è stato creato)
@@ -84,6 +118,13 @@ thread_local! {
 impl Overlay {
     fn read(&mut self) {
         self.data.push(self.sampler.sample());
+        if let Some(f) = &self.frames {
+            if let Some(pid) = front() {
+                f.watch(pid);
+            }
+            self.data.frames = f.stats();
+        }
+        self.data.gpu_reading = self.gpu.as_ref().and_then(|g| g.read()).unwrap_or_default();
         // il firmware si interroga meno spesso
         if self.ticks % 2 == 0 {
             if let Some(l) = &self.lenovo {
@@ -199,7 +240,11 @@ fn tick(hwnd: HWND) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => tick(hwnd),
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => {
+            // la sessione di Windows sopravvive al processo: va chiusa
+            STATE.with(|s| s.borrow_mut().take());
+            PostQuitMessage(0)
+        }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     LRESULT(0)
@@ -221,6 +266,8 @@ pub fn run() {
                 settings: Settings::load(),
                 sampler: Default::default(),
                 lenovo: Lenovo::open(),
+                frames: legion_fps::Session::start("GoshellFPS").ok(),
+                gpu: legion_adlx::Gpu::open(),
                 data: Data::default(),
                 ticks: 0,
                 canvas: None,

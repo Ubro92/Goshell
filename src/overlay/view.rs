@@ -3,6 +3,8 @@
 //! (600 in altezza). Quello che il sistema non dà non si mostra.
 use crate::draw::{Align, Canvas, Color, Rect};
 use crate::settings::Settings;
+use legion_adlx::Reading;
+use legion_fps::Stats;
 use legion_overlay::Sample;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -13,6 +15,7 @@ const LINE: f32 = 30.0;
 const COLUMN: f32 = 244.0;
 const HISTORY: usize = 60;
 
+const FPS: Color = Color::rgb(255, 255, 255);
 const CPU: Color = Color::rgb(96, 205, 255);
 const GPU: Color = Color::rgb(199, 155, 255);
 const RAM: Color = Color::rgb(255, 196, 107);
@@ -58,6 +61,9 @@ impl Config {
 #[derive(Default)]
 pub struct Data {
     pub sample: Sample,
+    /// FPS del programma in primo piano.
+    pub frames: Option<Stats>,
+    pub gpu_reading: Reading,
     pub temp: Option<u32>,
     pub fan: Option<u32>,
     pub tdp: Option<u32>,
@@ -79,6 +85,10 @@ impl Data {
             }
         }
         self.sample = sample;
+    }
+
+    fn gpu_watts(&self) -> Option<f32> {
+        self.gpu_reading.power.or(self.gpu_reading.board_power)
     }
 
     fn power(&self) -> Option<&'static str> {
@@ -104,6 +114,8 @@ enum Piece {
     Threads,
     /// Andamento nel tempo: vero per la GPU.
     Trend(bool),
+    /// Tempi degli ultimi fotogrammi.
+    FrameTimes,
 }
 
 struct Group {
@@ -123,6 +135,16 @@ fn groups(cfg: &Config, d: &Data) -> Vec<Group> {
         }
     };
 
+    if let Some(f) = &d.frames {
+        let mut p = vec![Label("FPS"), Value(format!("{:.0}", f.fps), "")];
+        if graphs {
+            p.push(FrameTimes);
+        }
+        p.push(Value(decimal(f.frame_ms), "ms"));
+        p.push(Value(format!("{:.0}", f.low1), "1%"));
+        add(FPS, p);
+    }
+
     let mut p = vec![Label("CPU")];
     if graphs && !s.threads.is_empty() {
         p.push(Threads);
@@ -136,7 +158,11 @@ fn groups(cfg: &Config, d: &Data) -> Vec<Group> {
     if graphs {
         p.push(Trend(true));
     }
+    let g = &d.gpu_reading;
     p.extend(s.gpu.map(|v| Value(format!("{v:.0}"), "%")));
+    p.extend(g.temperature.map(|v| Value(format!("{v:.0}"), "°")));
+    p.extend(g.clock.map(|v| Value(v.to_string(), "MHz")));
+    p.extend(d.gpu_watts().map(|v| Value(format!("{v:.0}"), "W")));
     p.extend(s.vram.map(|v| Value(decimal(v), "GB video")));
     add(GPU, p);
 
@@ -185,6 +211,7 @@ fn width<T: Deref<Target = ID2D1RenderTarget>>(c: &mut Canvas<T>, d: &Data, p: &
         Piece::Value(v, u) => c.measure(v, z.value, true) + if u.is_empty() { 0.0 } else { 1.0 + c.measure(u, z.unit, false) },
         Piece::Threads => d.sample.threads.len() as f32 * 3.0,
         Piece::Trend(_) => 30.0,
+        Piece::FrameTimes => 40.0,
     }
 }
 
@@ -248,11 +275,24 @@ fn line<T: Deref<Target = ID2D1RenderTarget>>(c: &mut Canvas<T>, cfg: &Config, d
                         c.fill(Rect::new(px + n as f32 * 3.0, 24.0 - h, 2.0, h), 0.0, g.color);
                     }
                 }
+                Piece::FrameTimes => frame_times(c, d, Rect::new(px, 7.0, pw, 16.0), g.color),
                 Piece::Trend(gpu) => trend(c, if *gpu { &d.gpu } else { &d.cpu }, Rect::new(px, 7.0, pw, 16.0), g.color),
             }
             px += pw + z.gap;
         }
         x += gw + space;
+    }
+}
+
+/// Un fotogramma per punto: piatto è fluido. La scala parte da 33 ms (30 FPS).
+fn frame_times<T: Deref<Target = ID2D1RenderTarget>>(c: &Canvas<T>, d: &Data, r: Rect, color: Color) {
+    let Some(times) = d.frames.as_ref().map(|f| &f.times).filter(|t| t.len() > 1) else { return };
+    let top = times.iter().fold(33.4f32, |a, &b| a.max(b)).min(100.0);
+    let step = r.w / (times.len() - 1) as f32;
+    let y = |v: f32| r.y + r.h - v.min(top) / top * r.h;
+    for (i, w) in times.windows(2).enumerate() {
+        let x = r.x + step * i as f32;
+        c.line(x, y(w[0]), x + step, y(w[1]), color, 1.0);
     }
 }
 
@@ -270,7 +310,7 @@ const INNER: f32 = COLUMN - 2.0 * LEFT;
 impl<T: Deref<Target = ID2D1RenderTarget>> Column<'_, T> {
     fn title(&mut self, name: &str, right: &str, color: Color) {
         // le quattro sezioni si dividono l'altezza
-        self.y += if self.y > 0.0 { 20.0 } else { 6.0 };
+        self.y += if self.y > 0.0 { 10.0 } else { 4.0 };
         let r = Rect::new(LEFT, self.y, INNER, 15.0);
         self.c.text(name, r, 11.0, true, Align::Left, color);
         self.c.text(right, r, 11.0, true, Align::Right, color);
@@ -326,6 +366,19 @@ fn column<T: Deref<Target = ID2D1RenderTarget>>(c: &mut Canvas<T>, cfg: &Config,
     let mut col = Column { c, y: 0.0 };
     let percent = |v: Option<f32>| v.map_or(String::new(), |v| format!("{v:.0}%"));
 
+    let number = |v: f32| format!("{v:.0}");
+    let f = d.frames.as_ref();
+    col.title("FPS", &f.map_or("—".into(), |f| number(f.fps)), FPS);
+    if let Some(f) = f {
+        col.pairs(&[("Media", Some(number(f.average))), ("Massimo", Some(number(f.max)))]);
+        col.pairs(&[("1% low", Some(number(f.low1))), ("0,1% low", Some(number(f.low01)))]);
+        col.pairs(&[("Fotogramma", Some(format!("{} ms", decimal(f.frame_ms))))]);
+        let r = Rect::new(LEFT, col.y + 3.0, INNER, 30.0);
+        col.c.fill(r, 3.0, Color(255, 255, 255, 13));
+        frame_times(col.c, d, r, FPS);
+        col.y += 35.0;
+    }
+
     col.title("CPU", &percent(s.cpu), CPU);
     col.pairs(&[("Temp.", d.temp.map(|t| format!("{t} °C"))), ("Freq.", s.ghz.map(|v| format!("{} GHz", decimal(v))))]);
     col.trend(&d.cpu, CPU);
@@ -333,6 +386,12 @@ fn column<T: Deref<Target = ID2D1RenderTarget>>(c: &mut Canvas<T>, cfg: &Config,
 
     col.title("GPU", &percent(s.gpu), GPU);
     col.trend(&d.gpu, GPU);
+    let g = &d.gpu_reading;
+    let degrees = |v: Option<f32>| v.map(|v| format!("{v:.0} °C"));
+    let mhz = |v: Option<u32>| v.map(|v| format!("{v} MHz"));
+    col.pairs(&[("Temp.", degrees(g.temperature)), ("Punto caldo", degrees(g.hotspot))]);
+    col.pairs(&[("GPU", mhz(g.clock)), ("Mem.", mhz(g.memory_clock))]);
+    col.pairs(&[("Potenza", d.gpu_watts().map(|v| format!("{} W", decimal(v)))), ("Tens.", g.voltage.map(|v| format!("{v} mV")))]);
     col.pairs(&[("Memoria video", s.vram.map(|v| format!("{} GB", decimal(v))))]);
 
     col.title("MEMORIA", "", RAM);

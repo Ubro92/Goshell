@@ -1,0 +1,12 @@
+[package]
+name = "legion-adlx"
+version = "0.1.0"
+edition = "2021"
+description = "Misure della GPU AMD dalla libreria ADLX del driver grafico (amdadlx64.dll). Nessun altro driver."
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+]

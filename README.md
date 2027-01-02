@@ -32,7 +32,7 @@ Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferm
 - **OptiScaler**: installa, aggiorna e rimuove l'ultima versione ufficiale nel gioco scelto, rimettendo i file sostituiti. Rifiuta le cartelle con EasyAntiCheat o BattlEye.
 
 Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller, lettura dei tasti Legion e delle batterie, mappatura, effetto "I miei", installazione di OptiScaler.
-Non ancora presenti: FPS e dati dettagliati della GPU nell'overlay, rimappatura di M1, profili per gioco, regolazioni di OptiScaler dal menu, GIF e copertine orizzontali nella libreria.
+Non ancora presenti: rimappatura di M1, profili per gioco, regolazioni di OptiScaler dal menu, GIF e copertine orizzontali nella libreria.
 Il menu non blocca i comandi del controller verso il gioco. L'effetto "I miei" è animato da Goshell (10 aggiornamenti al secondo), quindi si ferma se il programma è chiuso.
 
 ## Libreria e GameShelf

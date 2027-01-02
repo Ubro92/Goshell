@@ -62,6 +62,13 @@ impl App {
         }
     }
 
+    /// Dopo un distacco il collegamento aperto non vale più.
+    pub(crate) fn controllers_back(&mut self) {
+        if self.lights.take().is_some() {
+            self.open_lights();
+        }
+    }
+
     pub(super) fn open_lights(&mut self) {
         // una risposta persa all'apertura non deve restare valida fino alla chiusura
         if self.lights.as_ref().is_some_and(|l| l.confirmed) {

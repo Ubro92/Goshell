@@ -6,7 +6,7 @@ windows = "0.58"
 
 [package]
 name = "goshell"
-version = "0.21.2"
+version = "0.22.0"
 edition = "2021"
 description = "Menu laterale leggero per handheld Windows"
 repository = "https://github.com/Ubro92/Goshell"
@@ -19,6 +19,8 @@ legion-gyro = { path = "crates/legion-gyro" }
 legion-mapping = { path = "crates/legion-mapping" }
 legion-power = { path = "crates/legion-power" }
 legion-overlay = { path = "crates/legion-overlay" }
+legion-fps = { path = "crates/legion-fps" }
+legion-adlx = { path = "crates/legion-adlx" }
 
 [dependencies.windows]
 workspace = true
