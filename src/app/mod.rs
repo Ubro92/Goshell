@@ -33,6 +33,7 @@ pub enum Effect {
     Hide,
     Redraw,
     /// Chiude la tendina e poi invia la scorciatoia.
+    TouchKeyboard,
     KeysAfterClose(Vec<VIRTUAL_KEY>),
     CheckUpdate,
     Library,

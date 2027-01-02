@@ -25,6 +25,7 @@ mod pad;
 mod role;
 mod settings;
 mod gyro;
+mod keyboard;
 mod radio;
 mod svg;
 mod sys;
@@ -142,7 +143,7 @@ fn sync_taskbar() {
 }
 
 fn keep_front() {
-    if shelf::modal() {
+    if shelf::modal() || keyboard::visible() {
         return;
     }
     sync_taskbar();
@@ -261,6 +262,14 @@ fn run(e: Effect) {
                     let _ = InvalidateRect(h, None, false);
                 }
             }
+        }
+        Effect::TouchKeyboard => {
+            if role::is_ui() {
+                hide();
+            } else {
+                role::post(role::ui(), role::WM_UI_CMD, role::HIDE);
+            }
+            keyboard::show();
         }
         Effect::KeysAfterClose(k) => {
             if role::is_ui() {
@@ -382,7 +391,7 @@ fn opti_result(r: Result<String, String>) {
 /// Libreria e tendina restano aperte finché il fuoco è su una delle due.
 fn focus_lost() {
     // una finestra di scelta file aperta dalla libreria non la deve chiudere
-    if shelf::modal() {
+    if shelf::modal() || keyboard::visible() {
         return;
     }
     let front = unsafe { GetForegroundWindow() };
@@ -415,6 +424,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 let ev = PAD.with(|p| p.borrow_mut().poll(open));
                 if ev.combo && combo_on && !ui {
                     toggle_drawer();
+                }
+                // con la tastiera aperta il controller scrive, non naviga
+                if open && keyboard::holds_the_pad() {
+                    return LRESULT(0);
                 }
                 for n in ev.nav {
                     let front = GetForegroundWindow();
@@ -568,7 +581,7 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
             if let Ok(e) = std::env::current_exe() {
-                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report() + &record::report() + &overlay::report());
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report() + &record::report() + &keyboard::report() + &overlay::report());
             }
             return;
         }

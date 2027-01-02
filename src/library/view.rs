@@ -9,7 +9,7 @@ use super::scan::{self, Game};
 use crate::app::Nav;
 use crate::draw::{Align, Canvas, Color, Rect};
 use crate::{sys, ui};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
@@ -25,6 +25,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use crate::keyboard;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -145,7 +146,22 @@ pub fn relayout(drawer: Option<HWND>) {
     redraw();
 }
 
+/// La tastiera si apre entrando in un campo di testo e si chiude uscendone.
+fn follow_typing(typing: bool) {
+    thread_local!(static TYPING: Cell<bool> = const { Cell::new(false) });
+    if TYPING.with(|t| t.replace(typing)) != typing {
+        if typing {
+            keyboard::show();
+        } else {
+            keyboard::hide();
+        }
+    }
+}
+
 fn redraw() {
+    if let Some(typing) = with(|l| l.panel.as_ref().is_some_and(|p| matches!(p.page, panel::Page::Text(_)))) {
+        follow_typing(typing);
+    }
     if let Some(h) = window() {
         unsafe {
             let _ = InvalidateRect(h, None, false);
@@ -194,6 +210,7 @@ pub fn open(download: bool, drawer: Option<HWND>) {
 pub fn close(restore_focus: bool) {
     let Some(l) = LIB.with(|l| l.try_borrow_mut().ok().and_then(|mut l| l.take())) else { return };
     TOUCH.with(|t| t.replace(None));
+    follow_typing(false);
     let (hwnd, previous) = (l.hwnd, l.previous);
     drop(l);
     unsafe {
@@ -523,7 +540,7 @@ fn act(a: Act) {
             with(|l| l.panel = None);
             refresh();
         }
-        Act::Keyboard => sys::send_keys(&[VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)]),
+        Act::Keyboard => keyboard::show(),
         other => {
             with(|l| apply(l, other, &id));
         }
@@ -1293,7 +1310,8 @@ fn draw_panel(l: &mut Library, width: f32, height: f32) {
     } else {
         (width - w) / 2.0
     };
-    let y = (height - h) / 2.0;
+    // scrivendo sta in alto: sotto c'è la tastiera
+    let y = if text { 24.0f32.min((height - h) / 2.0) } else { (height - h) / 2.0 };
     cv.fill(Rect::new(x, y, w, h), 12.0, t.bg);
     cv.stroke(Rect::new(x, y, w, h), 12.0, t.stroke, 1.0);
     cv.text(&title, Rect::new(x + 20.0, y + 12.0, w - 40.0, 32.0), 18.0, true, Align::Left, t.tx);

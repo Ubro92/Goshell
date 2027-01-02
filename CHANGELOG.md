@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.21.1
+
+- Tastiera: il tasto rapido e la libreria aprono la tastiera touch di Windows, quella con la disposizione «Gamepad», al posto della vecchia tastiera su schermo.
+- Libreria: la tastiera si apre da sola nei campi di testo e si chiude all'uscita; il riquadro sta in alto per non finirle sotto.
+- Libreria: aprire la tastiera non chiude più la libreria, e mentre è aperta il controller scrive senza muovere anche i menu.
+
 ## 0.21.0
 
 - Nuovo overlay delle prestazioni (Prestazioni → Overlay, tasto rapido «Overlay» o `Ctrl+Alt+O`): una riga alta quanto la banda nera di un gioco 16:9, in tre stili (Barra, Isole, Strumenti), oppure una colonna estesa con ogni thread della CPU, GPU, memoria ed energia. Posizione e sfondo si regolano.

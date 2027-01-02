@@ -61,7 +61,7 @@ impl App {
                 }
             }
             Id::Revert => self.cancel_keep(),
-            Id::Keyboard => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_CONTROL, VIRTUAL_KEY(b'O' as u16)])),
+            Id::Keyboard => self.effects.push(Effect::TouchKeyboard),
             Id::Screenshot => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_SNAPSHOT])),
             Id::Desktop => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VIRTUAL_KEY(b'D' as u16)])),
             Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
