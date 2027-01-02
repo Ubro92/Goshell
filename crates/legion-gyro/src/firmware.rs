@@ -28,8 +28,8 @@ impl Output {
     fn target(self) -> usize {
         match self {
             Output::Mouse => 0,
-            Output::LeftStick => 2,
-            Output::RightStick => 3,
+            Output::LeftStick => 1,
+            Output::RightStick => 2,
         }
     }
 }
@@ -37,8 +37,8 @@ impl Output {
 /// Stato del giroscopio di un controller, letto dal firmware.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Gyro {
-    /// 0 spento, 1 mouse, 2 levetta sinistra, 3 levetta destra: l'ordine di
-    /// `SetGyroStatus` nella libreria di Legion Space (il firmware vuole +1).
+    /// 0 spento, 1 levetta sinistra, 2 levetta destra, 3 mouse: l'ordine di
+    /// `GyroAsDevice` in Legion Space (il firmware vuole +1).
     pub target: usize,
     pub sensitivity: u32,
     pub invert_x: bool,
@@ -160,6 +160,11 @@ fn gyro_set(c: &Controller, side: usize, sub: u8, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stick_targets_follow_legion_space() {
+        assert_eq!(Output::ALL.map(Output::target), [0, 1, 2]);
+    }
 
     #[test]
     fn gyro_map_leaves_other_fields_unchanged() {

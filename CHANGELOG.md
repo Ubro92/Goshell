@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.21.2
+- Giroscopio come levetta: "Levetta S" e "Levetta D" ora muovono la levetta scelta. Prima i valori mandati al controller erano sfalsati: la destra chiedeva il mouse e la sinistra chiedeva la levetta destra.
+
 ## 0.21.1
 
 - Tastiera: il tasto rapido e la libreria aprono la tastiera touch di Windows, quella con la disposizione «Gamepad», al posto della vecchia tastiera su schermo.
