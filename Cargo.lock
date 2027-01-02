@@ -4,11 +4,12 @@ version = 4
 
 [[package]]
 name = "goshell"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "legion-controller",
  "legion-gyro",
  "legion-mapping",
+ "legion-overlay",
  "legion-power",
  "legion-rgb",
  "serde_json",
@@ -41,6 +42,13 @@ name = "legion-mapping"
 version = "0.1.0"
 dependencies = [
  "legion-controller",
+ "windows",
+]
+
+[[package]]
+name = "legion-overlay"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 

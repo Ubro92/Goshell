@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.21.0
+
+- Nuovo overlay delle prestazioni (Prestazioni → Overlay, tasto rapido «Overlay» o `Ctrl+Alt+O`): una riga alta quanto la banda nera di un gioco 16:9, in tre stili (Barra, Isole, Strumenti), oppure una colonna estesa con ogni thread della CPU, GPU, memoria ed energia. Posizione e sfondo si regolano.
+- Le misure usano le sole interfacce di Windows, senza driver; il processo dell'overlay esiste solo mentre è acceso.
+- Registrazione: in Home → Personalizza si sceglie fra Game Bar e AMD Software. Con AMD si usano le sue scorciatoie (lette dal registro) e la cartella «Radeon ReLive».
+- La diagnostica riporta le impostazioni di registrazione di AMD e le misure dell'overlay.
+- Non ancora presenti nell'overlay: FPS, temperatura, frequenza e potenza della GPU. L'overlay può non comparire sui giochi a schermo intero esclusivo.
+
 ## 0.20.0
 
 - Home: il giroscopio è un unico tasto doppio nella griglia rapida, con la Legion Go divisa in tre zone (sinistro, tablet, destro) da toccare.

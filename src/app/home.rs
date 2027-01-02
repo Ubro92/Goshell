@@ -14,7 +14,7 @@ pub(super) const QUICK: [(&str, &str, bool); 9] = [
 ];
 
 /// Tasti rapidi della Home: (chiave, nome, presente all'inizio).
-pub(super) const TILES: [(&str, &str, bool); 18] = [
+pub(super) const TILES: [(&str, &str, bool); 19] = [
     ("mute", "Muto", true),
     ("mic", "Microfono", true),
     ("wifi", "Wi-Fi", true),
@@ -22,6 +22,7 @@ pub(super) const TILES: [(&str, &str, bool); 18] = [
     ("gyro", "Giroscopio", true),
     ("rec", "Registra", true),
     ("rec30", "Ultimi 30 s", true),
+    ("overlay", "Overlay prestazioni", true),
     ("recshot", "Cattura di gioco", false),
     ("recdir", "Cartella video", false),
     ("keyboard", "Tastiera", true),
@@ -162,8 +163,9 @@ impl App {
                 let m = sys::muted(true)?;
                 (Id::Mic, if m { ic::MIC_OFF } else { ic::MIC }, "Microfono", !m)
             }
-            "rec" => (Id::Record, ic::RECORD, "Registra", false),
-            "rec30" => (Id::RecordLast, ic::HISTORY, "Ultimi 30 s", false),
+            "rec" => (Id::Record, ic::RECORD, if record::amd(&self.settings) { "Reg. AMD" } else { "Registra" }, false),
+            "rec30" => (Id::RecordLast, ic::HISTORY, if record::amd(&self.settings) { "Replica AMD" } else { "Ultimi 30 s" }, false),
+            "overlay" => (Id::Overlay, ic::SPEED, "Overlay", self.settings.flag("ov_on", false)),
             "recshot" => (Id::RecordShot, ic::CAMERA, "Cattura", false),
             "recdir" => (Id::RecordFolder, ic::FOLDER, "Video", false),
             "keyboard" => (Id::Keyboard, ic::KEYBOARD, "Tastiera", false),

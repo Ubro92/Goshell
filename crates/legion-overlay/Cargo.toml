@@ -1,0 +1,15 @@
+[package]
+name = "legion-overlay"
+version = "0.1.0"
+edition = "2021"
+description = "Misure per un overlay delle prestazioni: CPU per thread, GPU, memoria, batteria. Senza driver."
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+]

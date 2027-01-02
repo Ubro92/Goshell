@@ -15,6 +15,8 @@ use crate::input;
 use crate::radio;
 use crate::library::{self, data::Data, scan::Game};
 use crate::optiscaler;
+use crate::overlay;
+use crate::record;
 use crate::keys;
 use crate::lenovo::{self, Lenovo};
 use crate::lights::{self, Lights, Remap, Rgb};
@@ -212,6 +214,12 @@ impl App {
                 v.push(Item::header("Tasti rapidi"));
                 for (n, (i, on)) in self.tiles().into_iter().enumerate() {
                     v.push(Item::new(Id::Tile(n), Kind::Order(on), TILES[i].1));
+                }
+                v.push(Item::header("Registrazione"));
+                let sel = Some(record::amd(&self.settings) as usize);
+                v.push(Item::new(Id::RecSource, Kind::Seg { options: record::SOURCES.to_vec(), sel }, "Registra con").icon(ic::RECORD));
+                if record::amd(&self.settings) {
+                    v.push(Item::info("Con AMD Software", "La replica istantanea va accesa nelle sue impostazioni"));
                 }
                 v.push(Item::header("Risoluzioni in Home"));
                 v.push(Item::info(format!("Fino a {MAX_SIZES} tasti"), "Compaiono con la voce «Risoluzione» accesa"));

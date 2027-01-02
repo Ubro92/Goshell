@@ -48,10 +48,11 @@ pub enum Align {
     Right,
 }
 
-pub struct Canvas {
+/// Il bersaglio è di norma una finestra; per le finestre trasparenti è fuori schermo.
+pub struct Canvas<T = ID2D1HwndRenderTarget> {
     factory: ID2D1Factory,
     dwrite: IDWriteFactory,
-    pub rt: ID2D1HwndRenderTarget,
+    pub rt: T,
     brush: ID2D1SolidColorBrush,
     family: HSTRING,
     formats: HashMap<(u32, bool, Align), IDWriteTextFormat>,
@@ -130,6 +131,44 @@ impl Canvas {
         }
     }
 
+}
+
+impl Canvas<ID2D1DCRenderTarget> {
+    /// Bersaglio in memoria con trasparenza; `dpi` fissa la scala delle coordinate.
+    pub fn offscreen(dpi: f32) -> windows::core::Result<Self> {
+        unsafe {
+            let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                pixelFormat: D2D1_PIXEL_FORMAT { format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: dpi,
+                dpiY: dpi,
+                ..Default::default()
+            };
+            let rt = factory.CreateDCRenderTarget(&props)?;
+            // su fondo trasparente il ClearType lascia aloni colorati
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let brush = rt.CreateSolidColorBrush(&Color::rgb(0, 0, 0).f(), None)?;
+            let family = family(&dwrite);
+            Ok(Canvas { factory, dwrite, rt, brush, family, formats: HashMap::new(), icons: HashMap::new(), gradients: Default::default(), gain: 1.0.into(), mirror: None.into() })
+        }
+    }
+}
+
+impl<T: std::ops::Deref<Target = ID2D1RenderTarget>> Canvas<T> {
+    /// Larghezza di una riga di testo.
+    pub fn measure(&mut self, s: &str, size: f32, bold: bool) -> f32 {
+        let Some(format) = self.format(size, bold, Align::Left).cloned() else { return 0.0 };
+        let text: Vec<u16> = s.encode_utf16().collect();
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&text, &format, 4000.0, 100.0) else { return 0.0 };
+            let _ = layout.GetMetrics(&mut m);
+        }
+        m.widthIncludingTrailingWhitespace
+    }
+
     fn set(&self, c: Color) -> &ID2D1SolidColorBrush {
         let mut f = c.f();
         f.a *= self.gain.get();
@@ -171,14 +210,15 @@ impl Canvas {
     }
 
     /// Testo su una riga, centrato in verticale nel riquadro.
-    pub fn text(&mut self, s: &str, r: Rect, size: f32, bold: bool, align: Align, c: Color) {
+    /// Crea una volta sola il formato per misura, peso e allineamento.
+    fn format(&mut self, size: f32, bold: bool, align: Align) -> Option<&IDWriteTextFormat> {
         let key = ((size * 10.0) as u32, bold, align);
         if !self.formats.contains_key(&key) {
             let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
             let f = unsafe {
                 self.dwrite.CreateTextFormat(&self.family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("it-IT"))
             };
-            let Ok(f) = f else { return };
+            let f = f.ok()?;
             unsafe {
                 let _ = f.SetTextAlignment(match align {
                     Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -190,10 +230,15 @@ impl Canvas {
             }
             self.formats.insert(key, f);
         }
+        self.formats.get(&key)
+    }
+
+    pub fn text(&mut self, s: &str, r: Rect, size: f32, bold: bool, align: Align, c: Color) {
+        let Some(format) = self.format(size, bold, align).cloned() else { return };
         let text: Vec<u16> = s.encode_utf16().collect();
         unsafe {
             self.brush.SetColor(&c.f());
-            self.rt.DrawText(&text, &self.formats[&key], &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.rt.DrawText(&text, &format, &r.d2d(), &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
 

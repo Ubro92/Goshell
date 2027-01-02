@@ -2,6 +2,13 @@
 use super::*;
 
 impl App {
+    fn record(&mut self, act: record::Act) {
+        match record::keys(&self.settings, act) {
+            Ok(k) => self.chord(&k),
+            Err(why) => self.say(why),
+        }
+    }
+
     pub(super) fn set_slider(&mut self, id: Id, v: u32) {
         match id {
             Id::Limit(i) => {
@@ -12,6 +19,7 @@ impl App {
                 }
             }
             Id::Brightness => sys::set_brightness(v),
+            Id::OvAlpha => self.settings.set("ov_alpha", v),
             Id::FanPoint(i) => {
                 let Some(cur) = self.fan else { return };
                 let next = lenovo::shape(cur, i, v);
@@ -58,17 +66,13 @@ impl App {
             Id::Desktop => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VIRTUAL_KEY(b'D' as u16)])),
             Id::Tasks => self.effects.push(Effect::KeysAfterClose(vec![VK_LWIN, VK_TAB])),
             Id::Clip => self.chord(&[VK_LWIN, VK_SHIFT, VIRTUAL_KEY(b'S' as u16)]),
-            Id::Record | Id::RecordLast | Id::RecordShot if sys::gamebar_disabled() => {
-                self.say("Game Bar disattivata: riattivala dalla scheda Sistema")
-            }
-            Id::Record => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'R' as u16)]),
+            Id::Record => self.record(record::Act::Toggle),
             Id::Wifi => radio::toggle(radio::WIFI),
             Id::Bluetooth => radio::toggle(radio::BLUETOOTH),
-            Id::RecordLast => self.chord(&[VK_LWIN, VK_MENU, VIRTUAL_KEY(b'G' as u16)]),
-            Id::RecordShot => self.chord(&[VK_LWIN, VK_MENU, VK_SNAPSHOT]),
+            Id::RecordLast => self.record(record::Act::Last),
+            Id::RecordShot => self.record(record::Act::Shot),
             Id::RecordFolder => {
-                let home = std::env::var("USERPROFILE").unwrap_or_default();
-                sys::open(&format!("{home}\\Videos\\Captures"));
+                sys::open(&record::folder(&self.settings));
                 self.effects.push(Effect::Hide);
             }
             Id::Notifications => self.chord(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
@@ -158,6 +162,11 @@ impl App {
                 self.save_quick(&q);
             }
             Id::PowerMode | Id::LenovoMode | Id::Limit(_) | Id::FanProfile | Id::FanPoint(_) | Id::Brightness | Id::Volume | Id::ResQuick | Id::None => {}
+            Id::Overlay => {
+                let on = !self.settings.flag("ov_on", false);
+                self.settings.set("ov_on", on as u8);
+            }
+            Id::RecSource | Id::OvFull | Id::OvStyle | Id::OvPos | Id::OvAlpha => {}
             Id::TrayStyle | Id::TrayColor | Id::LightFx | Id::LightColor | Id::LightBri | Id::LightSpeed | Id::Vibration | Id::PadSleep => {}
             Id::OptiGame => {
                 self.set_sub(Sub::OptiGame);
@@ -373,6 +382,14 @@ impl App {
                 }
             }
             Id::LightColor => self.set_light(|c| c.color = i),
+            Id::RecSource => self.settings.set("rec_src", i),
+            Id::OvFull => self.settings.set("ov_full", (i == 1) as u8),
+            Id::OvStyle => self.settings.set("ov_style", i),
+            // in basso per la riga, a destra per la colonna
+            Id::OvPos => {
+                let key = if self.settings.flag("ov_full", false) { "ov_right" } else { "ov_bottom" };
+                self.settings.set(key, (i == 1) as u8);
+            }
             Id::TrayStyle => self.settings.set("tray_g", (i == 1) as u8),
             Id::TrayColor => self.settings.set("tray_color", i),
             Id::FanProfile => {

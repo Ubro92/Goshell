@@ -12,6 +12,7 @@ Un solo eseguibile portable.
 |---|---|
 | Apri / chiudi | Legion R, Vista + Menu, `Ctrl+Alt+G`, icona di notifica |
 | Libreria giochi | Legion L, `Ctrl+Alt+L`, voce della Home, menu dell'icona di notifica |
+| Overlay prestazioni | `Ctrl+Alt+O`, tasto rapido in Home, scheda Prestazioni |
 | Cambia scheda | LB / RB, `Q` / `E` |
 | Muoviti e conferma | croce o levetta sinistra, A, frecce, Invio, tocco |
 | Indietro | B, `Esc` |
@@ -31,7 +32,7 @@ Eseguibile non firmato: al primo avvio Windows SmartScreen può chiedere conferm
 - **OptiScaler**: installa, aggiorna e rimuove l'ultima versione ufficiale nel gioco scelto, rimettendo i file sostituiti. Rifiuta le cartelle con EasyAntiCheat o BattlEye.
 
 Da verificare su hardware reale: scrittura del TDP, limite di ricarica, ventola, comandi dei controller, lettura dei tasti Legion e delle batterie, mappatura, effetto "I miei", installazione di OptiScaler.
-Non ancora presenti: overlay delle prestazioni in gioco, curve ventole, rimappatura di M1, profili per gioco, regolazioni di OptiScaler dal menu, GIF e copertine orizzontali nella libreria.
+Non ancora presenti: FPS e dati dettagliati della GPU nell'overlay, rimappatura di M1, profili per gioco, regolazioni di OptiScaler dal menu, GIF e copertine orizzontali nella libreria.
 Il menu non blocca i comandi del controller verso il gioco. L'effetto "I miei" è animato da Goshell (10 aggiornamenti al secondo), quindi si ferma se il programma è chiuso.
 
 ## Libreria e GameShelf

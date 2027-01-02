@@ -19,6 +19,8 @@ mod lenovo;
 mod library;
 mod lights;
 mod optiscaler;
+mod overlay;
+mod record;
 mod pad;
 mod role;
 mod settings;
@@ -67,6 +69,8 @@ const TIMER_TICK: usize = 2;
 const TIMER_KEYS: usize = 3;
 const TIMER_LIGHTS: usize = 4;
 const TIMER_APPLY: usize = 8;
+/// Dopo l'avvio: l'eventuale overlay della volta precedente ha avuto il tempo di chiudersi.
+const TIMER_OVERLAY: usize = 9;
 const WM_TABLET_QUERYSYSTEMGESTURESTATUS: u32 = 0x02CC;
 const WIDTH: f32 = 460.0;
 
@@ -439,6 +443,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     apply_lights();
                 }
             }
+            TIMER_OVERLAY => {
+                let _ = KillTimer(hwnd, TIMER_OVERLAY);
+                sync_overlay();
+            }
             TIMER_APPLY => {
                 let _ = KillTimer(hwnd, TIMER_APPLY);
                 with_app(|a| a.flush());
@@ -450,6 +458,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             _ => {}
         },
         WM_HOTKEY if wp.0 == 2 => ui_command(role::TOGGLE_LIBRARY),
+        WM_HOTKEY if wp.0 == 3 => {
+            with_app(|a| {
+                a.settings.reload();
+                let on = !a.settings.flag("ov_on", false);
+                a.settings.set("ov_on", on as u8);
+            });
+            sync_overlay();
+        }
         WM_HOTKEY => ui_command(role::TOGGLE_MENU),
         WM_SHOWDRAWER => ui_command(role::SHOW_MENU),
         role::WM_UI_CMD => ui_execute(wp.0),
@@ -462,6 +478,7 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         });
             if !role::is_ui() {
                 refresh_tray();
+                sync_overlay();
             }
         }
         role::WM_LIGHTS => {
@@ -527,6 +544,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION if wp.0 != 0 => with_app(|a| a.cancel_keep()),
         WM_DESTROY => {
+            if !role::is_ui() {
+                overlay::close();
+            }
             let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
             PostQuitMessage(0);
         }
@@ -548,9 +568,12 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if has("--diag") {
             if let Ok(e) = std::env::current_exe() {
-                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report());
+                let _ = std::fs::write(e.with_file_name("goshell-diag.txt"), lenovo::diagnostics() + &lights::report() + &gyro::report() + &record::report() + &overlay::report());
             }
             return;
+        }
+        if has("--overlay") {
+            return overlay::run();
         }
         if let Some(i) = args.iter().position(|a| a == "--ui") {
             return run_ui(args.get(i + 1).map_or("menu", String::as_str));
@@ -602,8 +625,10 @@ fn main() {
         with_app(|a| gyro::restore(&a.settings));
         let _ = RegisterHotKey(main, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'G' as u32);
         let _ = RegisterHotKey(main, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'L' as u32);
+        let _ = RegisterHotKey(main, 3, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, b'O' as u32);
         SetTimer(main, TIMER_PAD, 100, None);
         SetTimer(main, TIMER_LIGHTS, 3000, None);
+        SetTimer(main, TIMER_OVERLAY, 1500, None);
         input::start(main, WM_PADKEYS);
         // avvio manuale: si apre subito; dall'avvio automatico resta nascosto
         if has("--library") {
@@ -612,6 +637,14 @@ fn main() {
             ui_command(role::SHOW_MENU);
         }
         message_loop();
+    }
+}
+
+/// Residente: accende o spegne il processo dell'overlay.
+fn sync_overlay() {
+    let on = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().map(|a| a.settings.flag("ov_on", false))));
+    if let Some(on) = on {
+        overlay::sync(on);
     }
 }
 

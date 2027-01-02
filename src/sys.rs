@@ -28,6 +28,12 @@ pub fn wide(s: &str) -> Vec<u16> {
 }
 
 // ---------- registro ----------
+/// Ora locale "hh:mm".
+pub fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}", t.wHour, t.wMinute)
+}
+
 pub fn reg_dword(root: HKEY, key: &str, name: &str) -> Option<u32> {
     let mut v = 0u32;
     let mut len = 4u32;

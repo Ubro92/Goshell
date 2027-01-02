@@ -2,11 +2,33 @@
 use super::*;
 
 impl App {
+    fn overlay_items(&self, v: &mut Vec<Item>) {
+        use crate::icons as ic;
+        let s = &self.settings;
+        let on = s.flag("ov_on", false);
+        let full = s.flag("ov_full", false);
+        v.push(Item::header("Overlay prestazioni"));
+        v.push(Item::new(Id::Overlay, Kind::Toggle(on), "Mostra overlay").desc("Anche con Ctrl + Alt + O").icon(ic::SPEED));
+        if !on {
+            return;
+        }
+        v.push(Item::new(Id::OvFull, Kind::Seg { options: vec!["Compatto", "Esteso"], sel: Some(full as usize) }, "Formato").icon(ic::FULLSCREEN));
+        let (options, key) = if full { (vec!["A sinistra", "A destra"], "ov_right") } else { (vec!["In alto", "In basso"], "ov_bottom") };
+        if !full {
+            let style = s.get("ov_style").and_then(|v| v.parse().ok()).unwrap_or(0).min(overlay::STYLES.len() - 1);
+            v.push(Item::new(Id::OvStyle, Kind::Seg { options: overlay::STYLES.to_vec(), sel: Some(style) }, "Stile").icon(ic::EDIT));
+        }
+        v.push(Item::new(Id::OvPos, Kind::Seg { options, sel: Some(s.flag(key, false) as usize) }, "Posizione").icon(ic::DESKTOP));
+        let alpha = s.get("ov_alpha").and_then(|v| v.parse().ok()).unwrap_or(80).min(100);
+        v.push(Item::new(Id::OvAlpha, Kind::Slider { v: alpha, min: 0, max: 100, unit: "%" }, "Sfondo"));
+    }
+
     pub(super) fn performance(&self, v: &mut Vec<Item>) {
         use crate::icons as ic;
         let admin = self.settings.flag("admin", false);
         let Some(l) = &self.lenovo else {
             self.quick_item("stats", v);
+            self.overlay_items(v);
             if !lenovo::supported_model() {
                 v.push(Item::info("TDP non disponibile", format!("Provato solo per il modello {}", lenovo::MODEL)));
             } else if sys::elevated() {
@@ -26,6 +48,7 @@ impl App {
         }
         v.push(Item::new(Id::None, Kind::Stats(s), ""));
         self.quick_item("mode", v);
+        self.overlay_items(v);
         if l.mode() == Some(lenovo::CUSTOM) {
             for (i, (name, _)) in lenovo::LIMITS.iter().enumerate() {
                 if let (Some(r), Some(cur)) = (l.ranges[i], l.limit(i)) {

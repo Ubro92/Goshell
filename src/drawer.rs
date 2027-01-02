@@ -103,8 +103,7 @@ pub(super) fn paint(hwnd: HWND) {
             let (Ok(mut a), Ok(mut d)) = (a.try_borrow_mut(), d.try_borrow_mut()) else { return };
             let (Some(app), Some(dr)) = (a.as_mut(), d.as_mut()) else { return };
             let size = unsafe { dr.canvas.rt.GetSize() };
-            let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            let clock = format!("{:02}:{:02}", time.wHour, time.wMinute);
+            let clock = sys::clock();
             // due passate al massimo: la seconda se il fuoco era fuori vista
             for _ in 0..2 {
                 let view = ui::View {
