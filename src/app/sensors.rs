@@ -2,7 +2,7 @@
 use super::*;
 use crate::gyro::TABLET;
 
-pub(super) const GYRO_MODES: [&str; 3] = ["Mouse", "Levetta S", "Levetta D"];
+pub(super) const GYRO_MODES: [&str; 4] = ["Mouse", "Levetta S", "Levetta D", "Libero"];
 
 /// Ognuno dei tre giroscopi ha le sue impostazioni.
 pub(super) const GYRO_SOURCES: [&str; 3] = ["Sinistro", "Destro", "Tablet"];
@@ -21,6 +21,9 @@ impl App {
         let options = if n == TABLET { vec![GYRO_MODES[0]] } else { GYRO_MODES.to_vec() };
         let out = gyro::output(&self.settings, n) as usize;
         v.push(Item::new(Id::GyroTarget, Kind::Seg { options, sel: Some(out) }, "Si comporta come").icon(ic::SYNC));
+        if out == 3 {
+            v.push(Item::info("Sensori accesi, senza mappatura", "Per i programmi che leggono i controller Legion"));
+        }
         if n == TABLET {
             v.push(Item::info("Il tablet muove solo il mouse", "Come levetta servirebbe un controller virtuale"));
         }

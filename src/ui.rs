@@ -351,14 +351,13 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::
                         if n == 0 {
                             cv.fill(d, 6.0, t.card);
                             let lit = [0, 1, 2].map(|z| tiles.get(i + z).is_some_and(|t| t.3));
-                            gyro_art(cv, t, d, lit, name);
+                            // zona scelta: 0 sinistra, 1 tablet, 2 destra
+                            let focus = (0..3).find(|z| v.focus == first + i + z).map(|z| [0, 2, 1][z]);
+                            gyro_art(cv, t, d, lit, focus, name);
                         }
                         // zone del disegno largo 212: sinistro, tablet, destro
                         let (from, width) = [(0.0, 68.0), (68.0, 76.0), (144.0, 68.0)][[0, 2, 1][n.min(2)]];
                         let c = Rect::new(d.x + from * d.w / 212.0, d.y, width * d.w / 212.0, h);
-                        if v.focus == first + i {
-                            cv.stroke(c, 6.0, t.tx, 2.0);
-                        }
                         hit(&mut out, c, first + i, Part::Body);
                         if n == 1 {
                             col += 2;
@@ -567,7 +566,7 @@ fn console(cv: &mut Canvas, t: &Theme, r: Rect, battery: Option<(u32, bool)>, le
 const TILE_DPAD: &str = "M13 27h3.6v3.6h3.6v3.8h-3.6v3.6h-3.6v-3.6h-3.6v-3.8h3.6z";
 
 /// Legion Go divisa in tre: il sensore acceso è pieno, gli altri a contorno.
-fn gyro_art(cv: &mut Canvas, t: &Theme, r: Rect, on: [bool; 3], label: &str) {
+fn gyro_art(cv: &mut Canvas, t: &Theme, r: Rect, on: [bool; 3], focus: Option<usize>, label: &str) {
     let u = r.w / 212.0;
     let k = 0.59 * u;
     let oy = r.y + 8.0 * u;
@@ -576,7 +575,15 @@ fn gyro_art(cv: &mut Canvas, t: &Theme, r: Rect, on: [bool; 3], label: &str) {
     let ink = |lit: bool| if lit { t.on } else { off };
     for (path, ox, lit) in [(L_PAD, 49.5, on[0]), (R_PAD, 69.5, on[2])] {
         let x = r.x + ox * u;
+        let picked = focus == Some(if path == L_PAD { 0 } else { 2 });
+        // scelta col controller: un alone che segue la sagoma
+        if picked {
+            cv.path(path, x, oy, k, Color(t.tx.0, t.tx.1, t.tx.2, 60), Some(7.0));
+        }
         cv.path(path, x, oy, k, if lit { t.ac } else { off }, if lit { None } else { Some(1.4) });
+        if picked {
+            cv.path(path, x, oy, k, t.tx, Some(1.8));
+        }
         let at = |px: f32, py: f32| (x + px * k, oy + py * k);
         let d = ink(lit);
         if path == L_PAD {
@@ -597,13 +604,20 @@ fn gyro_art(cv: &mut Canvas, t: &Theme, r: Rect, on: [bool; 3], label: &str) {
         }
     }
     let body = q(72.0, 8.0, 68.0, 40.0);
+    if focus == Some(1) {
+        cv.stroke(body, 3.0, Color(t.tx.0, t.tx.1, t.tx.2, 60), 7.0);
+    }
     if on[1] {
         cv.fill(body, 3.0, t.ac);
     } else {
         cv.stroke(body, 3.0, off, 1.4);
     }
+    if focus == Some(1) {
+        cv.stroke(body, 3.0, t.tx, 1.8);
+    }
     cv.stroke(q(76.0, 12.0, 60.0, 32.0), 1.5, ink(on[1]), 1.0);
-    cv.text(label, Rect::new(r.x, r.y + r.h - 19.0, r.w, 17.0), 12.0, false, Align::Center, t.tx);
+    let name = focus.map_or(label.to_string(), |z| format!("{label} · {}", ["sinistro", "tablet", "destro"][z]));
+    cv.text(&name, Rect::new(r.x, r.y + r.h - 19.0, r.w, 17.0), 12.0, false, Align::Center, t.tx);
 }
 
 const FRONT_L: &str = "M104 3L46 15Q10 24 7 62V262Q10 292 34 302L104 328Z";

@@ -67,12 +67,25 @@ pub fn report() -> String {
         Ok(s) => {
             let _ = s.stats();
             std::thread::sleep(Duration::from_millis(200));
-            format!("sessione aperta, {} eventi Present in 2 s", s.seen())
+            format!("sessione aperta, {} eventi Present in 2 s, generati (AFMF, FSR, XeSS) {:?}", s.seen(), s.made())
         }
         Err(e) => format!("sessione rifiutata, errore {e}"),
     };
     let gpu = legion_adlx::Gpu::open().map(|g| g.read());
-    format!("\n[Overlay]\n{:#?}\nFPS: {fps}\nADLX: {gpu:?}\n", sampler.sample())
+    let last = log_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    format!("\n[Overlay]\n{:#?}\nFPS: {fps}\n{last}ADLX: {gpu:?}\n", sampler.sample())
+}
+
+/// Quello che l'overlay ha visto mentre era acceso: con il menu aperto il gioco
+/// può non generare più fotogrammi, e la diagnostica da sola non basta.
+fn log_file() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok().map(|e| e.with_file_name("goshell-fps.txt"))
+}
+
+fn save_log(o: &Overlay) {
+    let (Some(f), Some(path)) = (&o.frames, log_file()) else { return };
+    let text = format!("Ultimo overlay: {} eventi Present, generati (AFMF, FSR, XeSS) {:?}\n", f.seen(), f.made());
+    let _ = std::fs::write(path, text);
 }
 
 /// Il processo che disegna in primo piano; `None` se è una finestra di Goshell.
@@ -242,7 +255,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER => tick(hwnd),
         WM_DESTROY => {
             // la sessione di Windows sopravvive al processo: va chiusa
-            STATE.with(|s| s.borrow_mut().take());
+            if let Some(o) = STATE.with(|s| s.borrow_mut().take()) {
+                save_log(&o);
+            }
             PostQuitMessage(0)
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

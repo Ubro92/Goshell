@@ -1,7 +1,7 @@
 //! Dagli istanti dei fotogrammi alle cifre mostrate.
 
 /// Un secondo nell'unità degli istanti (100 ns).
-const SECOND: i64 = 10_000_000;
+pub const SECOND: i64 = 10_000_000;
 /// Quanto indietro si guarda per media, minimi e massimo.
 pub const WINDOW: i64 = 60 * SECOND;
 /// Oltre questo intervallo non è un fotogramma lento: è una pausa.
@@ -24,6 +24,49 @@ pub struct Stats {
     pub max: f32,
     /// Ultimi tempi dei fotogrammi in millisecondi.
     pub times: Vec<f32>,
+    /// Presente solo se il driver o il gioco segnalano fotogrammi generati.
+    pub generated: Option<Generated>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tech {
+    /// AMD Fluid Motion Frames, nel driver.
+    Afmf,
+    Fsr,
+    Xess,
+}
+
+/// La tecnica di un evento di tipo fotogramma; `None` se non è generato.
+/// `flip`: evento di consegna (il tipo sta dopo sorgente, livello e numero).
+pub fn frame_tech(data: &[u8], flip: bool) -> Option<Tech> {
+    match data.get(if flip { 16 } else { 4 })? {
+        100 => Some(Tech::Afmf),
+        101 => Some(Tech::Fsr),
+        50 => Some(Tech::Xess),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Generated {
+    /// Fotogrammi al secondo a schermo.
+    pub shown: f32,
+    /// Quelli disegnati davvero dal gioco.
+    pub real: f32,
+    /// Vero se li aggiunge il driver (AFMF).
+    pub driver: bool,
+}
+
+impl Generated {
+    /// `presented`: consegne del gioco; `driver` e `in_game`: generati nell'ultimo secondo.
+    /// Quelli del driver si aggiungono, quelli del gioco sono già fra le consegne.
+    pub fn from(presented: f32, driver: f32, in_game: f32) -> Option<Generated> {
+        if driver > 0.0 {
+            Some(Generated { shown: presented + driver, real: presented, driver: true })
+        } else {
+            (in_game > 0.0).then(|| Generated { shown: presented, real: (presented - in_game).max(0.0), driver: false })
+        }
+    }
 }
 
 /// Fotogrammi al secondo di `count` intervalli lunghi in tutto `total`.
@@ -76,6 +119,7 @@ impl Stats {
             low1: low(100),
             low01: low(1000),
             max: max.max(fps),
+            generated: None,
             times: frames[frames.len().saturating_sub(RECENT)..].iter().map(|f| f.1 as f32 / 10_000.0).collect(),
         })
     }
@@ -112,6 +156,19 @@ mod tests {
         assert!((r.low01 - 10.0).abs() < 0.1, "{r:?}");
         assert!(r.low1 > 60.0 && r.low1 < 100.0);
         assert!(r.average > 99.0);
+    }
+
+    #[test]
+    fn generated_frames_are_told_apart() {
+        let mut flip = [0u8; 17];
+        flip[16] = 100;
+        assert_eq!(frame_tech(&flip, true), Some(Tech::Afmf));
+        assert_eq!(frame_tech(&[0, 0, 0, 0, 101], false), Some(Tech::Fsr));
+        assert_eq!(frame_tech(&[0, 0, 0, 0, 1], false), None);
+        assert_eq!(frame_tech(&[], true), None);
+        assert_eq!(Generated::from(60.0, 60.0, 0.0), Some(Generated { shown: 120.0, real: 60.0, driver: true }));
+        assert_eq!(Generated::from(120.0, 0.0, 60.0), Some(Generated { shown: 120.0, real: 60.0, driver: false }));
+        assert_eq!(Generated::from(60.0, 0.0, 0.0), None);
     }
 
     #[test]

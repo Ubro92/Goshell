@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.23.0
+- Overlay: fotogrammi generati. Se il driver (AFMF) o il gioco li segnalano a Windows, la riga mostra i reali e quelli a schermo (FG); la colonna ha anche la voce dedicata.
+- Registrazione: la scelta fra Game Bar e AMD è in Impostazioni, sotto «Disattiva Game Bar». Con la Game Bar disattivata si usa AMD.
+- Tasto Giroscopio: niente riquadro di selezione, si illumina la sagoma scelta e la scritta dice quale.
+- Giroscopio dei controller, nuova voce «Libero»: sensori accesi e inviati al PC senza mappatura.
+
 ## 0.22.0
 - Controller staccati e ricollegati: i comandi tornano senza riavviare Goshell. Il canale viene riaperto se per 3 secondi non arrivano i tasti, e luci e levette del giroscopio vengono rimesse.
 - Overlay, FPS: fotogrammi al secondo e tempo del fotogramma nella riga; nella colonna anche media, massimo, 1% e 0,1% low con grafico. Richiede Goshell come amministratore.

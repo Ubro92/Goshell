@@ -16,7 +16,7 @@ pub fn enabled(s: &Settings, source: usize) -> bool {
 /// Il tablet muove solo il mouse: come levetta servirebbe un controller virtuale.
 pub fn output(s: &Settings, source: usize) -> Output {
     let n: usize = s.get(&format!("{}_out", PREFIX[source])).and_then(|v| v.parse().ok()).unwrap_or(0);
-    if source == TABLET { Output::Mouse } else { Output::ALL[n.min(2)] }
+    if source == TABLET { Output::Mouse } else { Output::ALL[n.min(3)] }
 }
 
 /// Le regolazioni del sensore; `on` vale solo quando è Goshell a muovere il puntatore.
@@ -32,6 +32,7 @@ pub fn load(s: &Settings, source: usize) -> Config {
         invert_y: flag("_y"),
         swap: flag("_swap"),
         stick: enabled(s, source) && output(s, source) != Output::Mouse,
+        share: enabled(s, source) && output(s, source) == Output::Free,
     }
 }
 

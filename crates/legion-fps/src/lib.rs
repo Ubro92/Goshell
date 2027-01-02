@@ -3,7 +3,7 @@
 //! Nulla entra nel processo del gioco. Serve un processo amministratore.
 mod stats;
 
-pub use stats::{Stats, WINDOW};
+pub use stats::{Generated, Stats, Tech, WINDOW};
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -15,13 +15,17 @@ const DXGI: GUID = GUID::from_u128(0xCA11C036_0102_4A2D_A6AD_F03CFED5D3C9);
 const D3D9: GUID = GUID::from_u128(0x783ACA0A_790E_4D7F_8451_AA850511C6B9);
 const DXGKRNL: GUID = GUID::from_u128(0x802EC45A_1E99_4B83_9920_87C98277BA9D);
 
+/// Il nome è di Intel, ma ci scrivono anche i driver: dicono quali fotogrammi sono generati.
+const FRAME_TYPES: GUID = GUID::from_u128(0xECAA4712_4644_442F_B94C_A32F6CF8A499);
 /// Provider, parole chiave e numeri dei soli eventi richiesti.
-const PROVIDERS: [(GUID, u64, &[u16]); 3] = [
+const PROVIDERS: [(GUID, u64, &[u16]); 4] = [
     // Present e PresentMultiplaneOverlay
     (DXGI, 0x8000_0000_0000_0002, &[0x2a, 0x37]),
     (D3D9, 0x8000_0000_0000_0002, &[0x01]),
     // Present_Info
     (DXGKRNL, 0x0800_0001, &[0xb8]),
+    // tipo del fotogramma: dichiarato dal programma (1) o dal driver alla consegna (2)
+    (FRAME_TYPES, 0x1, &[1, 2]),
 ];
 
 #[derive(Default)]
@@ -29,6 +33,10 @@ struct Log {
     /// Istanti in decimi di microsecondo: quelli del programma e quelli del kernel.
     runtime: VecDeque<i64>,
     kernel: VecDeque<i64>,
+    /// Fotogrammi generati: dal driver (AFMF) e nel gioco (dichiarati alla consegna o dal programma).
+    driver: VecDeque<i64>,
+    delivered: VecDeque<i64>,
+    declared: VecDeque<i64>,
 }
 
 #[derive(Default)]
@@ -36,6 +44,8 @@ struct Shared {
     /// Processo di cui si tengono i fotogrammi.
     target: AtomicU32,
     seen: AtomicU32,
+    /// Eventi generati visti, per tecnica: AFMF, FSR, XeSS.
+    made: [AtomicU32; 3],
     log: Mutex<Log>,
 }
 
@@ -94,14 +104,37 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     if !known {
         return;
     }
+    let mine = h.ProcessId == shared.target.load(Ordering::Relaxed);
+    if h.ProviderId == FRAME_TYPES {
+        let data = if r.UserData.is_null() { &[][..] } else { std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize) };
+        let flip = h.EventDescriptor.Id == 2;
+        let Some(tech) = stats::frame_tech(data, flip) else { return };
+        shared.made[tech as usize].fetch_add(1, Ordering::Relaxed);
+        // la consegna avviene nel contesto del driver, non del gioco
+        if !flip && !mine {
+            return;
+        }
+        let Ok(mut log) = shared.log.lock() else { return };
+        let list = match (tech, flip) {
+            (Tech::Afmf, _) => &mut log.driver,
+            (_, true) => &mut log.delivered,
+            (_, false) => &mut log.declared,
+        };
+        keep(list, h.TimeStamp);
+        return;
+    }
     shared.seen.fetch_add(1, Ordering::Relaxed);
-    if h.ProcessId != shared.target.load(Ordering::Relaxed) {
+    if !mine {
         return;
     }
     let Ok(mut log) = shared.log.lock() else { return };
-    let list = if kernel { &mut log.kernel } else { &mut log.runtime };
-    list.push_back(h.TimeStamp);
-    while list.front().is_some_and(|&t| h.TimeStamp - t > WINDOW) {
+    keep(if kernel { &mut log.kernel } else { &mut log.runtime }, h.TimeStamp);
+}
+
+/// Aggiunge un istante e scarta quelli troppo vecchi.
+fn keep(list: &mut VecDeque<i64>, at: i64) {
+    list.push_back(at);
+    while list.front().is_some_and(|&t| at - t > WINDOW) {
         list.pop_front();
     }
 }
@@ -168,12 +201,21 @@ impl Session {
         let log = self.shared.log.lock().ok()?;
         // chi passa da DXGI o D3D9 ha anche gli eventi del kernel: basta il primo
         let list = if log.runtime.len() > 1 { &log.runtime } else { &log.kernel };
-        Stats::from(list.iter().copied(), now)
+        let mut stats = Stats::from(list.iter().copied(), now)?;
+        let last_second = |l: &VecDeque<i64>| l.iter().rev().take_while(|&&t| now - t <= stats::SECOND).count() as f32;
+        let in_game = last_second(&log.delivered).max(last_second(&log.declared));
+        stats.generated = Generated::from(stats.fps, last_second(&log.driver), in_game);
+        Some(stats)
     }
 
     /// Per la diagnostica: quanti eventi «Present» sono arrivati, di tutti i processi.
     pub fn seen(&self) -> u32 {
         self.shared.seen.load(Ordering::Relaxed)
+    }
+
+    /// Per la diagnostica: fotogrammi generati segnalati finora (AFMF, FSR, XeSS).
+    pub fn made(&self) -> [u32; 3] {
+        [0, 1, 2].map(|i| self.shared.made[i].load(Ordering::Relaxed))
     }
 }
 

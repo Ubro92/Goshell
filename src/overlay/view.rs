@@ -136,9 +136,12 @@ fn groups(cfg: &Config, d: &Data) -> Vec<Group> {
     };
 
     if let Some(f) = &d.frames {
-        let mut p = vec![Label("FPS"), Value(format!("{:.0}", f.fps), "")];
+        let mut p = vec![Label("FPS"), Value(format!("{:.0}", f.generated.map_or(f.fps, |g| g.real)), "")];
         if graphs {
             p.push(FrameTimes);
+        }
+        if let Some(g) = f.generated {
+            p.push(Value(format!("{:.0}", g.shown), "FG"));
         }
         p.push(Value(decimal(f.frame_ms), "ms"));
         p.push(Value(format!("{:.0}", f.low1), "1%"));
@@ -370,6 +373,10 @@ fn column<T: Deref<Target = ID2D1RenderTarget>>(c: &mut Canvas<T>, cfg: &Config,
     let f = d.frames.as_ref();
     col.title("FPS", &f.map_or("—".into(), |f| number(f.fps)), FPS);
     if let Some(f) = f {
+        if let Some(g) = f.generated {
+            let name = if g.driver { "Con AFMF" } else { "Con FG" };
+            col.pairs(&[(name, Some(number(g.shown))), ("Reali", Some(number(g.real)))]);
+        }
         col.pairs(&[("Media", Some(number(f.average))), ("Massimo", Some(number(f.max)))]);
         col.pairs(&[("1% low", Some(number(f.low1))), ("0,1% low", Some(number(f.low01)))]);
         col.pairs(&[("Fotogramma", Some(format!("{} ms", decimal(f.frame_ms))))]);

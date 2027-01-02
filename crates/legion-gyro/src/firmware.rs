@@ -20,14 +20,16 @@ pub enum Output {
     /// Levette emulate dal firmware.
     LeftStick,
     RightStick,
+    /// Nessuna mappatura: sensori accesi e inviati al PC, per i programmi che li leggono.
+    Free,
 }
 
 impl Output {
-    pub const ALL: [Output; 3] = [Output::Mouse, Output::LeftStick, Output::RightStick];
+    pub const ALL: [Output; 4] = [Output::Mouse, Output::LeftStick, Output::RightStick, Output::Free];
     /// Uscita da chiedere al firmware; il mouse non passa da lì.
     fn target(self) -> usize {
         match self {
-            Output::Mouse => 0,
+            Output::Mouse | Output::Free => 0,
             Output::LeftStick => 1,
             Output::RightStick => 2,
         }
@@ -59,9 +61,10 @@ fn gyro_map(sensitivity: u32, invert: Option<(bool, bool)>) -> [u8; 12] {
 }
 
 /// Programma nel firmware la levetta scelta, con tasto, sensibilità e assi; `None` o il
-/// mouse la liberano. Falso se il controller non ha confermato.
+/// mouse la liberano, «libero» lascia accesi i sensori. Falso se il controller non ha confermato.
 pub fn set_stick(c: &Controller, side: usize, stick: Option<(Output, &crate::Config)>) -> bool {
     match stick.filter(|s| s.0 != Output::Mouse) {
+        Some((Output::Free, _)) => c.set_imu(side, true) && c.set_gyro_target(side, 0),
         Some((out, cfg)) => {
             c.set_imu(side, true)
                 && c.set_gyro_target(side, out.target())
@@ -163,7 +166,7 @@ mod tests {
 
     #[test]
     fn stick_targets_follow_legion_space() {
-        assert_eq!(Output::ALL.map(Output::target), [0, 1, 2]);
+        assert_eq!(Output::ALL.map(Output::target), [0, 1, 2, 0]);
     }
 
     #[test]

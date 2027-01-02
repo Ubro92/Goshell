@@ -9,8 +9,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 pub const SOURCES: [&str; 2] = ["Game Bar", "AMD"];
 const AMD_KEY: &str = r"SOFTWARE\AMD\DVR";
 
+/// Con la Game Bar disattivata resta solo AMD.
 pub fn amd(s: &Settings) -> bool {
-    s.get("rec_src") == Some("1")
+    s.get("rec_src") == Some("1") || sys::gamebar_disabled()
 }
 
 #[derive(Clone, Copy)]
@@ -76,9 +77,6 @@ fn parse(text: &str) -> Option<Hotkey> {
 /// I tasti da inviare, o il motivo per cui non si può.
 pub fn keys(s: &Settings, act: Act) -> Result<Vec<VIRTUAL_KEY>, &'static str> {
     if !amd(s) {
-        if sys::gamebar_disabled() {
-            return Err("Game Bar disattivata: riattivala dalla scheda Sistema");
-        }
         return Ok(act.gamebar().to_vec());
     }
     let (name, default) = act.amd();

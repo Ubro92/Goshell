@@ -216,12 +216,6 @@ impl App {
                 for (n, (i, on)) in self.tiles().into_iter().enumerate() {
                     v.push(Item::new(Id::Tile(n), Kind::Order(on), TILES[i].1));
                 }
-                v.push(Item::header("Registrazione"));
-                let sel = Some(record::amd(&self.settings) as usize);
-                v.push(Item::new(Id::RecSource, Kind::Seg { options: record::SOURCES.to_vec(), sel }, "Registra con").icon(ic::RECORD));
-                if record::amd(&self.settings) {
-                    v.push(Item::info("Con AMD Software", "La replica istantanea va accesa nelle sue impostazioni"));
-                }
                 v.push(Item::header("Risoluzioni in Home"));
                 v.push(Item::info(format!("Fino a {MAX_SIZES} tasti"), "Compaiono con la voce «Risoluzione» accesa"));
                 let modes = screen_sizes();
@@ -335,7 +329,15 @@ impl App {
                     v.push(Item::header("Libreria"));
                     v.push(Item::new(Id::Covers, Kind::Toggle(self.settings.flag("covers", true)), "Scarica le copertine").desc("Cerca i titoli mancanti sul negozio Steam").icon(ic::SYNC));
                     v.push(Item::header("Windows"));
-                    v.push(Item::new(Id::GameBar, Kind::Toggle(sys::gamebar_disabled()), "Disattiva Game Bar").desc("Si perde anche la sua registrazione").icon(ic::CLOSE));
+                    v.push(Item::new(Id::GameBar, Kind::Toggle(sys::gamebar_disabled()), "Disattiva Game Bar").desc("La registrazione passa ad AMD").icon(ic::CLOSE));
+                    v.push(Item::header("Registrazione"));
+                    let sel = Some(record::amd(&self.settings) as usize);
+                    v.push(Item::new(Id::RecSource, Kind::Seg { options: record::SOURCES.to_vec(), sel }, "Registra con").icon(ic::RECORD));
+                    if sys::gamebar_disabled() {
+                        v.push(Item::info("Game Bar disattivata", "Si registra con AMD Software"));
+                    } else if record::amd(&self.settings) {
+                        v.push(Item::info("Con AMD Software", "La replica istantanea va accesa nelle sue impostazioni"));
+                    }
                     let form = match sys::device_form() {
                         Some(0x2E) => "Handheld (0x2E): rotazione disattivata".to_string(),
                         Some(f) => format!("0x{f:02X}"),
