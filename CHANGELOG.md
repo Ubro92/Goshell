@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.23.1
+- Tasto Giroscopio: l'evidenziazione era scambiata fra tablet e controller destro. Ora la sagoma illuminata e la scritta corrispondono a quello che si accende.
+
 ## 0.23.0
 - Overlay: fotogrammi generati. Se il driver (AFMF) o il gioco li segnalano a Windows, la riga mostra i reali e quelli a schermo (FG); la colonna ha anche la voce dedicata.
 - Registrazione: la scelta fra Game Bar e AMD è in Impostazioni, sotto «Disattiva Game Bar». Con la Game Bar disattivata si usa AMD.

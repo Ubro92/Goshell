@@ -352,7 +352,7 @@ pub fn paint(cv: &mut Canvas, t: &Theme, v: &View, wall: &mut crate::wallpaper::
                             cv.fill(d, 6.0, t.card);
                             let lit = [0, 1, 2].map(|z| tiles.get(i + z).is_some_and(|t| t.3));
                             // zona scelta: 0 sinistra, 1 tablet, 2 destra
-                            let focus = (0..3).find(|z| v.focus == first + i + z).map(|z| [0, 2, 1][z]);
+                            let focus = (0..3).find(|z| v.focus == first + i + z);
                             gyro_art(cv, t, d, lit, focus, name);
                         }
                         // zone del disegno largo 212: sinistro, tablet, destro
